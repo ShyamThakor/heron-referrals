@@ -1,0 +1,12 @@
+.env
+node_modules/
+**/node_modules/
+**/dist/
+**/dist-test/
+.DS_Store
+.env.*
+!.env.example
+*.log
+coverage/
+*.tsbuildinfo
+/PHASE_3_4_LIVE_VERIFICATION_EVIDENCE.md
