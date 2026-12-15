@@ -17,9 +17,11 @@ The database, Redis, and MinIO use project-scoped named volumes. The gateway and
 
 ## Quick start
 
-**Evaluator environment.** Ubuntu 24.04 x86-64, Docker Engine 27 and the Docker Compose v2 plugin. The setup commands require neither host Node.js nor Make. Git is used to obtain the checkout. Builds need access to the container image and npm registries. Docker Desktop is an option on macOS and Windows. A local Node.js install is only needed for optional host-side tests and builds. The Dockerfiles use Node.js 22.
+**Evaluator environment.** Ubuntu 24.04 x86-64, Docker Engine 27 and the Docker Compose v2 plugin. From a fresh checkout, follow the four steps below in order. The Node.js build image provides Node.js and npm. Setup requires no host Node.js, npm, or Make. Builds need access to the container image and npm registries. Docker Desktop is an option on macOS and Windows. Dockerfiles and the [Docker-only tests](#docker-only-tests) use Node.js 22.
 
-From the repository root in a fresh checkout:
+### 1. Configure the environment
+
+Run from the repository root:
 
 ```sh
 cp .env.example .env
@@ -27,19 +29,31 @@ cp .env.example .env
 
 Replace the credential placeholders in `.env`. Use separate values for `MYSQL_PASSWORD` and `MYSQL_ROOT_PASSWORD`. Match `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` to `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` for local MinIO. Set `JWT_SECRET` to a unique random value of at least 32 characters. Keep the service hostnames from the template when using Compose. See [environment configuration](docs/operations.md#environment-configuration) for optional SMTP and webhook settings.
 
+### 2. Build and start dependencies
+
 ```sh
 docker compose config --quiet
 docker compose build
 docker compose up -d --wait mysql redis minio
+```
+
+### 3. Migrate and seed demo data
+
+```sh
 docker compose run --rm api1 npm run db:migrate
 docker compose run --rm api1 npm run db:seed:demo
+```
+
+Run migrations before starting the API replicas and worker. Startup checks the Kysely migration ledger. See [database migration and rollout](docs/operations.md#database-migration-and-rollout) for updating an existing deployment.
+
+### 4. Start and open the application
+
+```sh
 docker compose up -d --wait
 docker compose ps
 ```
 
-Open [Heron Referrals](http://localhost:8080) and [Mailpit](http://localhost:8025). Mailpit also publishes SMTP on port 1025. Change the host ports through `HTTP_PORT`, `MAILPIT_HTTP_PORT`, and `MAILPIT_SMTP_PORT`.
-
-Run the one-off migration command before starting the API replicas and worker. Startup checks the required entries in the Kysely migration ledger. The API and worker never apply migrations on startup. See [database migration and rollout](docs/operations.md#database-migration-and-rollout) for updating an existing deployment.
+Open [Heron Referrals](http://localhost:8080) and sign in with a [demo account](#demo-accounts). Open [Mailpit](http://localhost:8025) to view development email. Mailpit also publishes SMTP on port 1025. Change the host ports through `HTTP_PORT`, `MAILPIT_HTTP_PORT`, and `MAILPIT_SMTP_PORT`. When you change `HTTP_PORT`, use the new port for the frontend and API URLs.
 
 ### Object storage
 
@@ -86,20 +100,21 @@ Both modes use the same application code and AWS SDK v3. If you switch providers
 
 ### Load 200,000 referrals
 
-Run the demo seed first, then run this command in an isolated evaluator or development database. It extends the first demo organisation.
+Run this separate benchmark in a disposable Compose project with dedicated volumes, after applying migrations and running the demo seed. It extends the first demo organisation.
 
 ```sh
 docker compose run --rm api1 npm run db:seed:large -- --count 200000
 ```
 
-Use a disposable Compose project with dedicated volumes. For a cleanup exercise, stop the worker before seeding so the overdue scanner does not modify benchmark records. Keep the worker stopped during cleanup.
+#### Optional benchmark cleanup
+
+If you plan to clean up the benchmark records, stop the worker before running the large seed so the overdue scanner leaves those records untouched. Keep the worker stopped during cleanup. Preview the cleanup first:
 
 ```sh
 docker compose run --rm api1 npm run db:seed:large:cleanup -- --dry-run
-docker compose run --rm api1 npm run db:seed:large:cleanup -- --confirm
 ```
 
-Run the confirmation command only in the disposable benchmark project after reviewing the dry run. Cleanup refuses application edits or protected references. See the [benchmark and cleanup instructions](docs/operations.md#optional-large-referral-dataset).
+**Data deletion.** `docker compose run --rm api1 npm run db:seed:large:cleanup -- --confirm` deletes benchmark data. Run it only in the disposable benchmark project after reviewing the dry run. Cleanup refuses application edits or protected references. See the [benchmark and cleanup instructions](docs/operations.md#optional-large-referral-dataset).
 
 ### Check the running services
 
@@ -132,7 +147,7 @@ Each clinic starts with 18 synthetic patients and 24 referrals that cover all se
 docker compose stop
 ```
 
-Stopping leaves project data available for the next run.
+Stopping leaves the MySQL, Redis, and MinIO volumes available for the next run. **Avoid `docker compose down --volumes` (or `-v`) unless you intend to delete those volumes and their data.** [Docker Compose volume removal](https://docs.docker.com/reference/cli/docker/compose/down/)
 
 ## Roles and screens
 
@@ -147,12 +162,42 @@ The server enforces these permissions. The frontend includes sign-in, referral b
 ## Workflows and integrations
 
 - **Referrals.** The worker extracts suggestions from text-based PDFs kept in private object storage. Staff confirm fields and link a patient before submission. The rule engine uses the first matching enabled rule, otherwise it requires one Clinician acceptance. Urgent deadlines use organisation-local business hours. See [PDF upload](docs/workflows-and-api.md#pdf-upload-and-private-storage) and [triage rules](docs/workflows-and-api.md#triage-rules).
-- **Partner API.** Fetch [OpenAPI JSON](http://localhost:8080/api/v1/openapi.json) from `/api/v1/openapi.json`. To get a key for either demo clinic, sign in as that clinic's Admin and use **Integrations → Partner API keys** or the [staff key-management route](docs/workflows-and-api.md#partner-api). Store the key when it is shown and send it as `X-API-Key`. The Partner API supports referral listing and detail, PDF submission, and attendance for booked referrals.
+- **Partner API.** Fetch the [public OpenAPI JSON](http://localhost:8080/api/v1/openapi.json) from `/api/v1/openapi.json`. The Partner API supports referral listing and detail, PDF submission, and attendance for booked referrals.
 - **Email and webhooks.** Workers email eligible triage reviewers, coordinators whose submissions are put on hold or rejected, and Admins when urgent referrals miss their booking deadline. Review local messages in Mailpit. In **Integrations → Webhooks**, an Admin can register a publicly reachable HTTPS URL and subscribe to `referral.status_changed`, `referral.triaged`, and `referral.booked`. See [events, signatures, and retries](docs/workflows-and-api.md#email-notifications-and-webhooks).
 - **Live updates and conflicts.** Authenticated Socket.IO connections refresh authorized lists and details and show viewers. Reconnected clients refresh from HTTP. Stale versioned edits return `409`, and the booking form retains the draft for explicit review. See [live updates and edit conflicts](docs/workflows-and-api.md#live-updates-and-edit-conflicts).
 - **Reports and exports.** Admin reports use organisation-timezone receipt cohorts. From the referral list, Admins can apply filters and queue a CSV. Open **CSV exports** to check job status and download the ready file. See [metrics, CSV security, and administration](docs/workflows-and-api.md#reports-csv-exports-and-administration).
 
+### Obtain API keys for both organisations
+
+1. Sign in as `admin@brook.example.org` using the [demo password](#demo-accounts). Open **Integrations → Partner API keys**.
+2. Select **Read-only** for listing and viewing referrals or **Read-write** to also upload PDFs and record attendance. Click **Create key**, then copy the secret from **New secret (shown once)**. Use it in the `X-API-Key` request header for Demo Brook Clinic.
+3. Sign out and sign in as `admin@vale.example.org` with the same demo password. Repeat the steps to obtain a separate key for Demo Vale Clinic.
+
+For scripted setup, the staff endpoint is `POST /api/partner-api-keys`. Authenticate with the Admin's bearer token for the organisation and send a JSON body with `scope` set to `read-only` or `read-write`. [Staff key-management example](docs/workflows-and-api.md#partner-api)
+
 ## Development checks and production builds
+
+### Docker-only tests
+
+Run from the repository root. This starts a disposable Node.js container with the locked dependencies and the synthetic PDF fixtures. The default suites run without starting the application stack. The opt-in live integration tests require a separate service stack.
+
+```sh
+tar -cf - \
+  backend/package.json backend/package-lock.json backend/tsconfig.json backend/tsconfig.test.json backend/src backend/tests \
+  frontend/package.json frontend/package-lock.json frontend/tsconfig.json frontend/index.html frontend/src frontend/tests \
+  samples \
+  | docker run --rm -i node:22-alpine sh -ec '
+    mkdir /workspace
+    tar -xf - -C /workspace
+    cd /workspace
+    npm --prefix backend ci --no-audit --no-fund
+    npm --prefix frontend ci --no-audit --no-fund
+    npm --prefix backend test
+    npm --prefix frontend test
+  '
+```
+
+### Host-side checks
 
 Host-side checks use Node.js 22 or 24 and npm. Each project has its own lockfile. Run from the repository root:
 
