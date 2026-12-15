@@ -1,3 +1,6 @@
+import { BookingService } from '../referrals/booking.js';
+import { createOrganisationSettingsRouter } from '../organisations/settings-routes.js';
+import { OrganisationSettingsService } from '../organisations/settings.js';
 import express from 'express';
 import { handleApiError } from './error-handler.js';
 import { safeErrorContext } from '../infrastructure/safe-errors.js';
@@ -96,6 +99,10 @@ export async function startApi(): Promise<void> {
     }),
   );
 
+  app.use('/organisation-settings', createOrganisationSettingsRouter(
+    authenticate, new OrganisationSettingsService(database, auditService),
+  ));
+
   const triageRuleService = new TriageRuleService(database, auditService);
   app.use(
     '/triage-rules',
@@ -127,6 +134,7 @@ export async function startApi(): Promise<void> {
     authenticate,
     uploadService: referralUploadService,
     reviewService: referralReviewService,
+    bookingService: new BookingService(database, auditService),
   });
   const triageService = new TriageService(
     database,

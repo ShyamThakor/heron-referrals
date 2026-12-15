@@ -12,11 +12,12 @@ function compare(key: string, operator: string, expected: any): Predicate {
   return (row) => {
     const value = row[key];
     switch (operator) {
-      case '=': return value === expected;
+      case '=': return value instanceof Date && expected instanceof Date ? +value === +expected : value === expected;
       case 'is': return (value ?? null) === expected;
       case 'in': return expected.includes(value);
       case '<=': return value != null && value <= expected;
       case '>': return value != null && value > expected;
+    case '<': return value != null && value < expected;
       default: throw new Error(`Unsupported test predicate: ${operator}`);
     }
   };
@@ -92,6 +93,13 @@ export class TestDatabase {
           if (upsert && table === 'patient_identity_guards' && rows.some((row) =>
             row.organisation_id === placement.organisation_id && row.identity_key === placement.identity_key,
           )) return [];
+          const existingSettings = upsert && table === 'organisation_settings'
+            ? rows.find((row) => row.organisation_id === placement.organisation_id) : undefined;
+          if (existingSettings) {
+            const { timezone, urgent_deadline_business_hours } = placement;
+            Object.assign(existingSettings, { timezone, urgent_deadline_business_hours });
+            return [];
+          }
           const defaults = table === 'triage_rules' ? { deleted_at: null, created_at: new Date(), updated_at: new Date() } : {};
           rows.push({ ...defaults, ...structuredClone(placement) });
           return [];
@@ -186,6 +194,7 @@ export function user(userId: string, role: AuthenticatedUser['role'], organisati
 export function referral(id: string, overrides: Row = {}): Row {
   return {
     id, organisation_id: 'org-1', version: 1, status: 'received', patient_id: 'patient-1',
+    received_at: new Date('2026-01-05T09:00:00Z'), urgent_deadline_at: null, booked_at: null, appointment_at: null,
     urgency: 'routine', specialty: 'dermatology', urgency_confirmed: true, specialty_confirmed: true, referring_practice: 'Example Practice',
     submitted_by_user_id: null, submitted_at: null, submission_round: 0,
     required_acceptances: null, eligible_group: null, eligible_user_ids_json: null,

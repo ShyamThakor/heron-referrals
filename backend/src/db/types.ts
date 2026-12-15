@@ -95,6 +95,9 @@ export interface ReferralsTable {
   patient_id: string | null;
   status: Generated<ReferralStatus>;
   received_at: Generated<Date>;
+  urgent_deadline_at: Date | null;
+  booked_at: Date | null;
+  appointment_at: Date | null;
   referring_practice: string | null;
   referring_doctor: string | null;
   letter_date: Date | string | null;

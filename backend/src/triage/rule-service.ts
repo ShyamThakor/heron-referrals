@@ -67,6 +67,7 @@ export class TriageRuleService {
   private async validateRuleInput(
     organisationId: string,
     input: UpsertTriageRuleInput,
+    executor: Kysely<Database>,
   ): Promise<void> {
     if (typeof input.name !== 'string' || !input.name.trim() || input.name.trim().length > 255) {
       throw new TriageRuleError('Rule name must contain 1 to 255 characters', 400);
@@ -94,7 +95,7 @@ export class TriageRuleService {
     }
 
     if (outcome.eligibleGroup === 'named_users' && outcome.eligibleUserIds) {
-      const rows = await this.db.selectFrom('users').select('id')
+      const rows = await executor.selectFrom('users').select('id')
         .where('organisation_id', '=', organisationId)
         .where('is_active', '=', true)
         .where('role', 'in', ['clinician', 'admin'])
@@ -102,6 +103,14 @@ export class TriageRuleService {
         .execute();
       if (rows.length !== outcome.eligibleUserIds.length) {
         throw new TriageRuleError('Named users must be active clinicians or admins in the organisation', 400);
+      }
+    } else if (input.isEnabled !== false && outcome.requiredAcceptances !== null) {
+      const voters = await executor.selectFrom('users').select('id')
+        .where('organisation_id', '=', organisationId).where('is_active', '=', true)
+        .where('role', '=', outcome.eligibleGroup === 'all_admins' ? 'admin' : 'clinician')
+        .limit(outcome.requiredAcceptances).execute();
+      if (voters.length < outcome.requiredAcceptances) {
+        throw new TriageRuleError('The rule has too few active eligible voters', 400);
       }
     }
   }
@@ -173,11 +182,11 @@ export class TriageRuleService {
   }
 
   async createRule(auth: AuthenticatedUser, input: UpsertTriageRuleInput) {
-    await this.validateRuleInput(auth.organisationId, input);
     const id = randomUUID();
 
     await this.db.transaction().execute(async (trx) => {
       await this.lockRuleOrder(trx, auth.organisationId);
+      await this.validateRuleInput(auth.organisationId, input, trx);
       const maxOrderRow = await trx
         .selectFrom('triage_rules')
         .select((eb) => eb.fn.max<number>('sort_order').as('maxOrder'))
@@ -238,10 +247,10 @@ export class TriageRuleService {
     ruleId: string,
     input: UpsertTriageRuleInput,
   ) {
-    await this.validateRuleInput(auth.organisationId, input);
 
     await this.db.transaction().execute(async (trx) => {
       await this.lockRuleOrder(trx, auth.organisationId);
+      await this.validateRuleInput(auth.organisationId, input, trx);
       const existing = await trx
         .selectFrom('triage_rules')
         .select('id')
@@ -356,6 +365,15 @@ export class TriageRuleService {
   ) {
     await this.db.transaction().execute(async (trx) => {
       await this.lockRuleOrder(trx, auth.organisationId);
+      if (isEnabled) {
+        const row = await trx.selectFrom('triage_rules').selectAll().where('id', '=', ruleId)
+          .where('organisation_id', '=', auth.organisationId).where('deleted_at', 'is', null).executeTakeFirst();
+        if (!row) throw new TriageRuleError('Triage rule not found', 404);
+        const rule = this.mapRuleRow(row);
+        if (!rule.conditions) throw new TriageRuleError('Invalid rule conditions', 400);
+        await this.validateRuleInput(auth.organisationId, { ...rule, conditions: rule.conditions, isEnabled: true }, trx);
+      }
+
       const result = await trx
         .updateTable('triage_rules')
         .set({ is_enabled: isEnabled })
@@ -419,6 +437,10 @@ export class TriageRuleService {
         'urgency',
         'specialty',
         'referring_practice',
+        'referring_practice_confirmed',
+        'urgency_confirmed',
+        'specialty_confirmed',
+        'status',
         'submitted_at',
       ])
       .where('id', '=', referralId)
@@ -430,6 +452,10 @@ export class TriageRuleService {
         'Referral not found or patient not yet linked',
         404,
       );
+    }
+
+    if (!referral.urgency_confirmed || !referral.specialty_confirmed || !referral.urgency || !referral.specialty) {
+      throw new TriageRuleError('Confirm urgency and specialty before previewing triage', 400);
     }
 
     const [patient, settings, rules] = await Promise.all([
@@ -450,7 +476,7 @@ export class TriageRuleService {
     const timeZone = settings?.timezone ?? 'UTC';
     const age = calculateAgeInYears(
       formatDateOnly(patient.date_of_birth),
-      referral.submitted_at ?? new Date(),
+      referral.status === 'received' || referral.status === 'on_hold' ? new Date() : referral.submitted_at ?? new Date(),
       timeZone,
     );
 
@@ -458,7 +484,7 @@ export class TriageRuleService {
       {
         urgency: referral.urgency,
         specialty: referral.specialty,
-        referringPractice: referral.referring_practice,
+        referringPractice: referral.referring_practice_confirmed ? referral.referring_practice : null,
         patientAgeYears: age,
       },
       rules,

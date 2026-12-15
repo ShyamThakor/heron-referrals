@@ -1,3 +1,4 @@
+import { bookingDetails, deadlineFromReceipt } from './booking.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { sql, type Kysely } from 'kysely';
 import type { AuditService } from '../audit/service.js';
@@ -146,6 +147,7 @@ export class ReferralReviewService {
           patientId: referral.patient_id,
           status: referral.status,
           receivedAt: referral.received_at,
+          ...bookingDetails(referral),
           referringPractice: referral.referring_practice,
           referringDoctor: referral.referring_doctor,
           letterDate: formatDateOnly(referral.letter_date),
@@ -330,9 +332,10 @@ export class ReferralReviewService {
     await this.db.transaction().execute(async (trx) => {
       const existing = await trx
         .selectFrom('referrals')
-        .select(['id', 'status', 'version'])
+        .select(['id', 'status', 'version', 'received_at', 'urgent_deadline_at'])
         .where('id', '=', referralId)
         .where('organisation_id', '=', auth.organisationId)
+        .forUpdate()
         .executeTakeFirst();
 
       if (!existing) {
@@ -349,6 +352,12 @@ export class ReferralReviewService {
           'Referral was modified by another user; reload and try again',
           409,
         );
+      }
+
+      if (input.urgency !== undefined) {
+        updates.urgent_deadline_at = input.urgency === 'urgent'
+          ? existing.urgent_deadline_at ?? await deadlineFromReceipt(trx, auth.organisationId, existing.received_at)
+          : null;
       }
 
       const result = await trx

@@ -2,7 +2,7 @@
 
 ## Step 1: Docker Compose and health checks
 
-The project currently implements the Step 1 infrastructure, Step 2.1 database connection/migration foundation, and the initial Step 2.2 organisation, user, settings, and audit-log schema. Authentication, patient/referral tables, workflows, APIs beyond health checks, and frontend product screens are intentionally not implemented yet.
+The backend supports authentication, PDF intake and extraction, patient matching, referral review, triage rules and decisions, and urgent booking deadlines. The frontend provides sign-in and role-based screens for organisation settings, overdue referrals, and booking. The workflow endpoints below are available through nginx.
 
 The only required host tools are Docker Engine and Docker Compose v2.
 
@@ -12,8 +12,11 @@ From the project directory:
 
 ```sh
 cp .env.example .env
+# Replace all credential placeholders in .env before starting services.
 docker compose build
-docker compose up -d
+docker compose up -d --wait mysql redis minio
+docker compose run --rm api1 npm run db:migrate
+docker compose up -d --wait
 docker compose ps
 ```
 
@@ -54,7 +57,7 @@ docker compose exec worker node -e "const net=require('node:net');const s=net.co
 
 The worker log should include `Worker mode ready; BullMQ is connected.` The listener check should print `No HTTP server is listening on port 3000`.
 
-The worker has no product job handlers in Step 1; any unexpected queued job is failed explicitly rather than acknowledged. The MinIO service uses the Bitnami legacy MinIO image because the upstream public image tag was unavailable during validation. Replace it with a currently maintained MinIO image source before production use.
+The worker processes PDF extraction jobs and recovers interrupted extraction attempts. The MinIO service uses the Bitnami legacy MinIO image because the upstream public image tag was unavailable during validation. Replace it with a currently maintained MinIO image source before production use.
 
 View application and infrastructure logs:
 
@@ -232,7 +235,7 @@ Confirm urgency and specialty by explicitly sending both values in a referral PA
 ### Coordinated backend cutover
 
 1. Pause write traffic and automated retries. Stop all old API writers and gracefully stop every old extraction worker, including instances outside Compose. Wait for in-flight writes to finish and verify the old processes are gone. Keep MySQL, Redis and object storage running. Keep the queue and its data.
-2. Back up the database and record migration status. Build the updated artifacts and apply migrations from a one-off updated API container. Keep application traffic paused until all four hardening migrations are recorded as applied.
+2. Back up the database and record migration status. Build the updated artifacts and apply migrations from a one-off updated API container. Keep application traffic paused until all required cutover migrations, including the deadline backfill, are recorded as applied.
 3. Start only updated APIs and workers. Check readiness, worker logs and recovery with controlled traffic before reopening writes. The updated processes check the migration ledger before serving or consuming. Older binaries can bypass the application lease and referral locking rules, so the startup check cannot make a mixed-version rollout safe.
 4. If startup or verification fails, pause traffic and stop the updated writers and workers. Keep the database and queue intact while investigating. Prefer fixing forward. Dropping the round-history table would discard snapshots, and rolling back lease columns would discard in-flight attempt state.
 
@@ -242,10 +245,38 @@ MySQL commits each DDL statement separately. If migration startup reports existi
 
 - For `20261214231000_guard_patient_creation`, verify the existing `patient_identity_guards` definition against the migration, including its composite primary key and organisation foreign key. If only `patients_organisation_dob_idx` is missing, apply only that index creation from the migration.
 - For `20261214232000_add_extraction_leases`, verify each of the four lease columns against the migration, including the attempt default. If only `referral_documents_recovery_idx` is missing, apply only that index creation from the migration.
-- The round-snapshot and confirmation migrations each use one DDL statement. If their objects exist but their ledger rows are missing, compare their complete definitions against their source migrations.
+- The round-snapshot, confirmation, and deadline-schema migrations each use one DDL statement. If their objects exist but their ledger rows are missing, compare their complete definitions against their source migrations. The deadline backfill is a separate resumable migration.
 - If the schema differs from the expected definitions, have the database operator reconcile it with an additive repair. Once the operator verifies that every statement for a pending migration is reflected exactly, reconcile only that migration's missing ledger entry in `kysely_migration` using its exact source filename without an extension and a UTC ISO-8601 timestamp. Do this in migration order under the exclusive maintenance window. Recheck status before invoking migrate for later pending migrations. Do not drop populated objects or blindly rerun a partial migration.
 
 Extraction timeout aborts the S3 request and its Node response stream, and terminates the isolated PDF parser thread. The lightweight synchronous referral-letter field scan runs outside that thread and has no cancellation hook. Lease-token checks still fence database writes.
+
+## Phase 5 settings and booking
+
+Open the nginx entry point and sign in with your organisation ID, email, and password. Admins can open Organisation settings. Coordinators and Admins can open Booking by referral ID or follow a referral from Overdue referrals. Appointment entry uses an explicit UTC offset so the chosen time does not depend on the browser timezone. The booking API accepts the appointment start and referral version. The screen can display an existing external referral reference, while saving an appointment reference requires a backend field.
+
+### Backend API
+
+### Triage rules
+
+Admins can list and create rules at `GET /api/triage-rules` and `POST /api/triage-rules`. Use `PATCH /api/triage-rules/:id` with the rule definition to edit it, `PATCH /api/triage-rules/:id/enabled` with `isEnabled` to toggle it, and `DELETE /api/triage-rules/:id` to soft-delete it. Send the IDs of all non-deleted rules, including disabled rules, in `orderedIds` to `POST /api/triage-rules/reorder`.
+
+Rules evaluate confirmed urgency, specialty, and referring practice, plus age in whole years on the organisation-local submission date. Use `urgency`, `specialty`, `referring_practice`, or `patient_age` in the conditions. Text fields and age support `equals`, `not_equals`, and `is_one_of`. Age also supports `greater_than` and `less_than`. Text comparisons ignore case and surrounding whitespace. Set `conditionLogic` to `and` or `or`.
+
+Only the first enabled match in Admin order applies. Set `outcomeType` to `require_acceptances`, `requiredAcceptances` to 1–3, and `eligibleGroup` to `all_clinicians`, `all_admins`, or `named_users`. The last option requires distinct active eligible `eligibleUserIds` from the organisation. Set `priority` to `low`, `normal`, `high`, or `urgent`. Alternatively use `auto_reject` with a `rejectionReason`. The default is one Clinician acceptance at Normal priority. A submitter cannot vote, and a submission that cannot reach its threshold returns HTTP 409. The deciding rule and evaluation are stored in the submission-round snapshot.
+
+Admins can send `{ "referralId": "…" }` to `POST /api/triage-rules/preview`. Preview uses the current rule set and requires a linked patient and confirmed urgency and specialty. It uses today's organisation-local date for a new submission or resubmission and the recorded submission date for an already submitted referral. Preview performs no writes and does not reserve eligible voters. Use submission-round history to see the historical decision.
+
+### Urgent deadlines and booking
+
+Admins can read or update settings at `GET /api/organisation-settings` and `PATCH /api/organisation-settings`. Send `timezone` as an IANA identifier such as `Europe/London`, `urgentDeadlineBusinessHours` as a whole number from 1 through 8,760, or both. The default is UTC and 48 business hours.
+
+When urgency is confirmed as Urgent, the API stores a deadline based on the original receipt instant. Business hours are 08:00–18:00 Monday through Friday in the organisation's timezone. Time outside that interval carries over to the next opening. Monday at 09:00 plus 48 business hours is Friday at 17:00. The Temporal polyfill resolves local workday boundaries to instants across timezone and daylight-saving changes. The calculation treats public holidays as regular weekdays. Existing deadlines survive settings edits and re-confirmation. Correcting urgency to a non-urgent value clears the active deadline.
+
+Coordinators and Admins can book or rebook at `POST /api/referrals/:id/book` with the latest `expectedVersion` and an `appointmentAt` timestamp with an explicit offset, such as `2026-10-21T14:30:00Z`. Only Triaged and Booked referrals can be scheduled. A stale version returns HTTP 409. Referral detail and booking responses return `urgentDeadlineAt`, `bookedAt`, `appointmentAt`, `bookedAfterDeadline`, `appointmentAfterDeadline`, and `overdue`. Booking at the deadline is on time. Booking later or choosing an appointment after the deadline is allowed, and the corresponding lateness flags are recorded in the audit event.
+
+`GET /api/referrals/overdue` returns up to 100 overdue referrals in the caller's organisation for Coordinators and Admins. Pass the returned `nextCursor` as `cursor` for the next page. A referral counts as overdue when the current instant is strictly past its deadline and it remains in an unbooked, non-final workflow state. The database query derives this from persisted timestamps, so the result does not depend on browser activity or a periodic worker update.
+
+During the coordinated cutover, apply the schema migration and backfill before starting updated APIs or workers. The backfill calculates deadlines from receipt using the settings available at cutover for existing urgent referrals that were confirmed or previously submitted. Historical settings from before the first stored deadline are unavailable. The schema rollback drops deadline and booking timestamps, so retain a backup before using it on populated data. Phase 5 introduces no environment variables.
 
 ## Background
 

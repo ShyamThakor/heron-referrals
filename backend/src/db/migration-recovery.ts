@@ -6,8 +6,11 @@ const leases = '20261214232000_add_extraction_leases';
 const snapshots = '20261214233000_preserve_submission_rounds';
 const confirmation = '20261215000100_add_referral_field_confirmation';
 
+const deadlines = '20261215000200_add_referral_booking_deadlines';
+const deadlineBackfill = '20261215000300_backfill_referral_deadlines';
+
 export function missingCutoverMigrations(applied: readonly string[]): string[] {
-  return [guards, leases, snapshots, confirmation].filter((name) => !applied.includes(name));
+  return [guards, leases, snapshots, confirmation, deadlines, deadlineBackfill].filter((name) => !applied.includes(name));
 }
 
 export async function requireCutoverMigrations(db: Kysely<Database>): Promise<void> {
@@ -49,6 +52,10 @@ export function incompleteHardeningMigrations(
   if (pending.has(confirmation) && tables.some((table) => table.name === 'referrals'
     && table.columns.some((column) => ['urgency_confirmed', 'specialty_confirmed', 'referring_practice_confirmed'].includes(column.name)))) {
     incomplete.push(confirmation);
+  }
+  if (pending.has(deadlines) && tables.some((table) => table.name === 'referrals'
+    && table.columns.some((column) => ['urgent_deadline_at', 'booked_at', 'appointment_at'].includes(column.name)))) {
+    incomplete.push(deadlines);
   }
   return incomplete;
 }

@@ -1,3 +1,4 @@
+import { deadlineFromReceipt } from '../referrals/booking.js';
 import { randomUUID } from 'node:crypto';
 import type { Kysely } from 'kysely';
 import type { AuditService } from '../audit/service.js';
@@ -144,6 +145,9 @@ export class TriageService {
         .updateTable('referrals')
         .set({
           status: nextStatus,
+          urgent_deadline_at: referral.urgency === 'urgent'
+            ? referral.urgent_deadline_at ?? await deadlineFromReceipt(trx, auth.organisationId, referral.received_at)
+            : null,
           submitted_by_user_id: auth.userId,
           submitted_at: now,
           submission_round: nextRound,

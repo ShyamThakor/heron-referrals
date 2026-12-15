@@ -1,3 +1,5 @@
+import { registerBookingRoutes } from './booking-routes.js';
+import type { BookingService } from './booking.js';
 import { Router, type NextFunction, type Request, type RequestHandler, type Response } from 'express';
 import multer, { MulterError } from 'multer';
 import { getAuthenticatedUser, requireRoles } from '../auth/middleware.js';
@@ -18,12 +20,14 @@ export interface ReferralRouterDependencies {
   authenticate: RequestHandler;
   uploadService: ReferralUploadService;
   reviewService?: ReferralReviewService;
+  bookingService?: BookingService;
 }
 
 export function createReferralRouter(
   dependencies: ReferralRouterDependencies,
 ): Router {
   const router = Router();
+  if (dependencies.bookingService) registerBookingRoutes(router, dependencies.authenticate, dependencies.bookingService);
   const upload = multer({
     storage: multer.memoryStorage(),
     limits: {
