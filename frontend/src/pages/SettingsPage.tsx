@@ -1,3 +1,4 @@
+import { PageHeader } from '../components/PageHeader';
 import { useState, type FormEvent } from 'react';
 import { errorMessage, type Api, type Settings } from '../app/api';
 import { useFormRequest, useResource } from '../app/resource';
@@ -42,18 +43,24 @@ function SettingsForm({ initial, api }: { initial: Settings; api: Api }) {
   }
 
   return (
-    <form className="panel form-stack narrow" onSubmit={save}>
-      <label>Organisation timezone
-        <input value={timezone} onChange={(event) => { setTimezone(event.target.value); setFeedback(null); }}
-          disabled={saving} required maxLength={64} aria-describedby="timezone-help" spellCheck={false} />
-      </label>
-      <p className="field-help" id="timezone-help">Use an IANA timezone, such as Europe/London.</p>
-      <label>Urgent deadline (business hours)
-        <input type="number" min={1} max={8760} step={1} value={hours} onChange={(event) => {
-          setHours(event.target.value); setFeedback(null);
-        }} disabled={saving} required aria-describedby="hours-help" />
-      </label>
-      <p className="field-help" id="hours-help">Default 48 hours. Business hours run Monday to Friday, 08:00–18:00 in the organisation timezone.</p>
+    <form className="panel form-stack narrow settings-form" onSubmit={save}>
+      <section className="form-stack" aria-labelledby="time-settings">
+        <h2 id="time-settings">Local time</h2>
+        <label>Organisation timezone
+          <input value={timezone} onChange={(event) => { setTimezone(event.target.value); setFeedback(null); }}
+            disabled={saving} required maxLength={64} aria-describedby="timezone-help" spellCheck={false} />
+        </label>
+        <p className="field-help" id="timezone-help">Use an IANA timezone, such as Europe/London.</p>
+      </section>
+      <section className="form-stack" aria-labelledby="deadline-settings">
+        <h2 id="deadline-settings">Urgent referrals</h2>
+        <label>Urgent deadline (business hours)
+          <input type="number" min={1} max={8760} step={1} value={hours} onChange={(event) => {
+            setHours(event.target.value); setFeedback(null);
+          }} disabled={saving} required aria-describedby="hours-help" />
+        </label>
+        <p className="field-help" id="hours-help">Default 48 hours. Business hours run Monday to Friday, 08:00–18:00 in the organisation timezone.</p>
+      </section>
       {feedback && <p className={`notice ${feedback.failed ? 'error' : 'success'}`} role={feedback.failed ? 'alert' : 'status'}>{feedback.message}</p>}
       <button disabled={saving}>{saving ? 'Saving…' : 'Save settings'}</button>
     </form>
@@ -64,7 +71,9 @@ export function SettingsPage({ api }: { api: Api }) {
   const { result, reload } = useResource(api.getSettings);
   return (
     <>
-      <h1>Organisation settings</h1>
+      <PageHeader title="Organisation settings">
+        <a className="button secondary" href="#/audit?type=organisation">Settings audit history</a>
+      </PageHeader>
       {result.type === 'loading' && <Loading>Loading organisation settings…</Loading>}
       {result.type === 'failed' && <ReadError message={result.message} retry={reload} />}
       {result.type === 'ready' && <SettingsForm api={api} initial={result.value} />}

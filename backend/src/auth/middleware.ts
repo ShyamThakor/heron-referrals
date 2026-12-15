@@ -1,7 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { AuthConfig } from '../config/auth.js';
 import type { UserRole } from '../db/types.js';
-import { InvalidTokenError, verifyAccessToken } from './jwt.js';
+import { InvalidTokenError, verifyAccessToken, type AccessTokenClaims } from './jwt.js';
 import type { SessionStore } from './session.js';
 import type { AuthenticatedUser } from './types.js';
 
@@ -13,6 +13,7 @@ export interface ActiveUserRecord {
   name: string;
   timezone: string;
   is_active: boolean | number;
+  session_revision?: number;
 }
 
 export interface AuthenticateDependencies {
@@ -82,39 +83,39 @@ export function createAuthenticateMiddleware(
     }
 
     try {
-      const session = await dependencies.sessionStore.get(claims.sid);
-      if (
-        !session ||
-        session.userId !== claims.sub ||
-        session.organisationId !== claims.org
-      ) {
-        response.status(401).json({ error: 'Session is invalid or revoked' });
-        return;
-      }
-
-      const user = await dependencies.findUserByIdAndOrganisation(
-        claims.sub,
-        claims.org,
-      );
-      if (!user || !Boolean(user.is_active)) {
-        await dependencies.sessionStore.revoke(claims.sid);
-        response.status(401).json({ error: 'User account is inactive or unavailable' });
-        return;
-      }
-
-      request.auth = {
-        userId: user.id,
-        organisationId: user.organisation_id,
-        role: user.role,
-        email: user.email,
-        name: user.name,
-        timezone: user.timezone,
-        sessionId: session.sessionId,
-      };
+      request.auth = await resolveStaffIdentity(dependencies, claims);
       next();
     } catch (error) {
-      next(error);
+      if (error instanceof UnauthorizedError) {
+        response.status(401).json({ error: error.message });
+      } else {
+        next(error);
+      }
     }
+  };
+}
+
+export async function resolveStaffIdentity(
+  dependencies: AuthenticateDependencies,
+  claims: Pick<AccessTokenClaims, 'sid' | 'sub' | 'org' | 'exp'>,
+): Promise<AuthenticatedUser> {
+  if (claims.exp <= Math.floor(Date.now() / 1000)) throw new UnauthorizedError('Invalid or expired token');
+  const session = await dependencies.sessionStore.get(claims.sid);
+  if (!session || session.userId !== claims.sub || session.organisationId !== claims.org) {
+    throw new UnauthorizedError('Session is invalid or revoked');
+  }
+  const user = await dependencies.findUserByIdAndOrganisation(claims.sub, claims.org);
+  if (!user || !Boolean(user.is_active)) {
+    await dependencies.sessionStore.revoke(claims.sid);
+    throw new UnauthorizedError('User account is inactive or unavailable');
+  }
+  if ((user.session_revision ?? 0) !== (session.userRevision ?? 0)) {
+    await dependencies.sessionStore.revoke(claims.sid);
+    throw new UnauthorizedError('Session is invalid or revoked');
+  }
+  return {
+    userId: user.id, organisationId: user.organisation_id, role: user.role, email: user.email,
+    name: user.name, timezone: user.timezone, sessionId: session.sessionId,
   };
 }
 

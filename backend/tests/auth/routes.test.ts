@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { before, describe, it } from 'node:test';
 import { httpFor } from '../helpers/http.js';
 import express from 'express';
-import { createAuthenticateMiddleware } from '../../src/auth/middleware.js';
+import { createAuthenticateMiddleware, requireOrganisationAccess } from '../../src/auth/middleware.js';
 import { hashPassword } from '../../src/auth/password.js';
 import type { LoginUserRecord } from '../../src/auth/repository.js';
 import { createAuthRouter } from '../../src/auth/routes.js';
@@ -96,32 +96,31 @@ describe('auth HTTP routes', () => {
         authConfig: testConfig,
         sessionStore,
         authenticate,
-        findUserByOrganisationAndEmail: async (organisationId, email) =>
-          users.find(
-            (u) => u.organisation_id === organisationId && u.email === email,
-          ) ?? null,
+        findLoginCandidatesByEmail: async (email, limit) =>
+          users.filter((u) => u.email === email).slice(0, limit),
       }),
     );
 
+    app.get('/organisations/:id/referrals', authenticate,
+      requireOrganisationAccess((req) => String(req.params.id)), (_req, res) => res.json({ ok: true }));
     request = httpFor(app);
   });
 
-  it('requires organisationId, email, and password on login', async () => {
+  it('requires both email and password on login', async () => {
     const response = await request(`/auth/login`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ email: 'alex@clinic.org', password: 'ClinicianPass123!' }),
+      body: JSON.stringify({ email: 'alex@clinic.org' }),
     });
 
     assert.equal(response.status, 400);
   });
 
-  it('authenticates scoped by organisationId and supports /me and /logout', async () => {
+  it('authenticates with email and password and scopes /me and protected resources', async () => {
     const loginRes = await request(`/auth/login`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        organisationId: 'org-1',
         email: 'ALEX@clinic.org',
         password: 'ClinicianPass123!',
       }),
@@ -137,6 +136,9 @@ describe('auth HTTP routes', () => {
     assert.equal(loginBody.user.id, 'user-org1');
     assert.equal(loginBody.user.organisationId, 'org-1');
     assert.equal(loginBody.user.role, 'clinician');
+    const headers = { authorization: `Bearer ${loginBody.accessToken}` };
+    assert.equal((await request('/organisations/org-1/referrals', { headers })).status, 200);
+    assert.equal((await request('/organisations/org-2/referrals', { headers })).status, 403);
 
     const meRes = await request(`/auth/me`, {
       headers: { authorization: `Bearer ${loginBody.accessToken}` },
@@ -165,7 +167,7 @@ describe('auth HTTP routes', () => {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        organisationId: 'org-2',
+        organisationId: 'org-1', // An obsolete or forged selector must not change the matched account.
         email: 'alex@clinic.org',
         password: 'AdminPass456!',
       }),
@@ -185,7 +187,6 @@ describe('auth HTTP routes', () => {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        organisationId: 'org-1',
         email: 'alex@clinic.org',
         password: 'wrong-password',
       }),
@@ -196,11 +197,32 @@ describe('auth HTTP routes', () => {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        organisationId: 'org-1',
         email: 'inactive@clinic.org',
         password: 'ClinicianPass123!',
       }),
     });
     assert.equal(inactiveRes.status, 403);
   });
+  it('fails closed on identical credentials, including a disabled duplicate, and on candidate overflow', async () => {
+    const base = users[0];
+    const ambiguous = 'ambiguous@clinic.org';
+    users.push(
+      { ...base, id: 'ambiguous-a', email: ambiguous },
+      { ...base, id: 'ambiguous-b', organisation_id: 'org-2', email: ambiguous, is_active: 0 },
+    );
+    const overflow = 'overflow@clinic.org';
+    for (let index = 0; index < 5; index++) {
+      users.push({ ...base, id: 'overflow-' + index, organisation_id: 'overflow-org-' + index, email: overflow });
+    }
+    for (const email of [ambiguous, overflow, 'unknown@clinic.org']) {
+      const response = await request('/auth/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email, password: 'ClinicianPass123!', organisationId: 'org-1' }),
+      });
+      assert.equal(response.status, 401);
+      assert.deepEqual(await response.json(), { error: 'Invalid credentials' });
+    }
+  });
+
 });

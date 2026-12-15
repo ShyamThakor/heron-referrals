@@ -51,21 +51,24 @@ function getAwsErrorCode(error: unknown): { name?: string; statusCode?: number }
 export class S3StorageService implements StorageService {
   private readonly client: S3Client;
   private readonly bucket: string;
+  private readonly provider: StorageConfig['provider'];
   private bucketReadyPromise: Promise<void> | null = null;
 
   constructor(config: StorageConfig) {
     this.bucket = config.bucket;
+    this.provider = config.provider;
     this.client = new S3Client({
       region: config.region,
-      endpoint: config.endpoint,
-      forcePathStyle: config.forcePathStyle,
-      credentials:
-        config.accessKeyId && config.secretAccessKey
-          ? {
+      ...(config.provider === 'minio'
+        ? {
+            endpoint: config.endpoint,
+            forcePathStyle: config.forcePathStyle,
+            credentials: {
               accessKeyId: config.accessKeyId,
               secretAccessKey: config.secretAccessKey,
-            }
-          : undefined,
+            },
+          }
+        : { ignoreConfiguredEndpointUrls: true }),
     });
   }
 
@@ -95,6 +98,9 @@ export class S3StorageService implements StorageService {
       const { name, statusCode } = getAwsErrorCode(error);
       const isMissing =
         name === 'NotFound' || name === 'NoSuchBucket' || statusCode === 404;
+      if (this.provider === 's3') {
+        throw new StorageError('Unable to verify AWS S3 bucket. Check the bucket, region, and workload permissions');
+      }
       if (!isMissing) {
         throw new StorageError('Unable to verify object storage bucket');
       }
@@ -155,6 +161,19 @@ export class S3StorageService implements StorageService {
       }
       throw new StorageError('Failed to retrieve document from object storage');
     }
+  }
+
+  async uploadExport(key: string, body: Readable, length: number, signal: AbortSignal): Promise<void> {
+    await this.ensureBucketExists();
+    await this.client.send(new PutObjectCommand({
+      Bucket: this.bucket, Key: key, Body: body, ContentType: 'text/csv; charset=utf-8', ContentLength: length,
+    }), { abortSignal: signal });
+  }
+
+  async openExport(key: string, signal: AbortSignal): Promise<Readable> {
+    const result = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key }), { abortSignal: signal });
+    if (!(result.Body instanceof Readable)) throw new StorageError('Export file unavailable');
+    return addAbortSignal(signal, result.Body);
   }
 
   async deleteObject(key: string): Promise<void> {

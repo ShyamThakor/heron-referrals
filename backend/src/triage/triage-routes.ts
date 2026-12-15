@@ -1,3 +1,5 @@
+import type { TriageEligibleGroup } from '../db/types.js';
+import { sendReferralVersionConflict } from '../referrals/version-conflict.js';
 import { Router, type RequestHandler } from 'express';
 import { getAuthenticatedUser, requireRoles } from '../auth/middleware.js';
 import type { TriageDecisionType } from '../db/types.js';
@@ -48,6 +50,7 @@ export function registerReferralTriageRoutes(
         );
         response.status(200).json(result);
       } catch (error) {
+        if (sendReferralVersionConflict(error, response)) return;
         if (error instanceof TriageError) {
           response.status(error.statusCode).json({ error: error.message });
           return;
@@ -66,7 +69,7 @@ export function registerReferralTriageRoutes(
         const history = await deps.triageService.getSubmissionHistory(
           getAuthenticatedUser(request), String(request.params.id),
         );
-        response.status(200).json(history);
+        response.set('Cache-Control', 'private, no-store').json(history);
       } catch (error) {
         if (error instanceof TriageError) {
           response.status(error.statusCode).json({ error: error.message });
@@ -85,8 +88,11 @@ export function registerReferralTriageRoutes(
       try {
         const auth = getAuthenticatedUser(request);
         const body = request.body as
-          | { decision?: TriageDecisionType; submissionRound?: number; comment?: string | null }
+          | { decision?: TriageDecisionType; submissionRound?: number; expectedVersion?: number; comment?: string | null }
           | undefined;
+        if (!Number.isSafeInteger(body?.expectedVersion) || body!.expectedVersion! < 1) {
+          throw new TriageError('expectedVersion must be a positive integer', 400);
+        }
         const result = await deps.triageService.recordDecision(
           auth,
           String(request.params.id),
@@ -94,10 +100,12 @@ export function registerReferralTriageRoutes(
             decision: body?.decision as TriageDecisionType,
             submissionRound: body?.submissionRound as number,
             comment: body?.comment,
+            expectedVersion: body?.expectedVersion,
           },
         );
         response.status(200).json(result);
       } catch (error) {
+        if (sendReferralVersionConflict(error, response)) return;
         if (error instanceof TriageError) {
           response.status(error.statusCode).json({ error: error.message });
           return;
@@ -107,6 +115,16 @@ export function registerReferralTriageRoutes(
     },
   );
 
+  router.get('/:id/reassignment-options', deps.authenticate, requireRoles('admin'), async (request, response, next) => {
+    try {
+      const options = await deps.triageService.getReassignmentOptions(getAuthenticatedUser(request), String(request.params.id));
+      response.set('Cache-Control', 'private, no-store').json(options);
+    } catch (error) {
+      if (!(error instanceof TriageError)) return next(error);
+      response.status(error.statusCode).json({ error: error.message });
+    }
+  });
+
   router.post(
     '/:id/reassign',
     deps.authenticate,
@@ -114,15 +132,17 @@ export function registerReferralTriageRoutes(
     async (request, response, next) => {
       try {
         const auth = getAuthenticatedUser(request);
-        const body = request.body as { eligibleUserIds?: string[] } | undefined;
+        const body = request.body as { eligibleUserIds?: string[]; eligibleGroup?: TriageEligibleGroup } | undefined;
         const result = await deps.triageService.reassignTriage(
           auth,
           String(request.params.id),
           body?.eligibleUserIds ?? [],
           request.body,
+          body?.eligibleGroup,
         );
         response.status(200).json(result);
       } catch (error) {
+        if (sendReferralVersionConflict(error, response)) return;
         if (error instanceof TriageError) {
           response.status(error.statusCode).json({ error: error.message });
           return;
@@ -143,7 +163,7 @@ export function registerReferralTriageRoutes(
           auth,
           String(request.params.id),
         );
-        response.status(200).json({ notes });
+        response.set('Cache-Control', 'private, no-store').json({ notes });
       } catch (error) {
         if (error instanceof TriageError) {
           response.status(error.statusCode).json({ error: error.message });
@@ -177,4 +197,20 @@ export function registerReferralTriageRoutes(
       }
     },
   );
+  router.patch('/:id/triage-notes/:noteId', deps.authenticate, requireRoles('clinician', 'admin'),
+    async (request, response, next) => {
+      try {
+        const { noteText, expectedUpdatedAt } = request.body ?? {};
+        if (typeof expectedUpdatedAt !== 'string' || !Number.isFinite(Date.parse(expectedUpdatedAt))) {
+          throw new TriageError('expectedUpdatedAt must be the note timestamp from the latest read', 400);
+        }
+        const note = await deps.triageService.createTriageNote(getAuthenticatedUser(request), String(request.params.id),
+          noteText, { id: String(request.params.noteId), expectedUpdatedAt });
+        response.json({ note });
+      } catch (error) {
+        if (!(error instanceof TriageError)) return next(error);
+        response.status(error.statusCode).json({ error: error.message });
+      }
+    });
+
 }

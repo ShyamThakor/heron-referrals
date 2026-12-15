@@ -88,6 +88,7 @@ class InMemoryReferralUploadRepository implements ReferralUploadRepository {
     input: CreateReferralWithDocumentInput,
     auditService: AuditService,
   ): Promise<CreateReferralWithDocumentResult> {
+    assert.ok('userId' in input.auth);
     await auditService.recordForUser(input.auth, {
       action: 'referral.uploaded',
       entityType: 'referral',

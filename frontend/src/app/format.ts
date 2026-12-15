@@ -1,14 +1,51 @@
-export function formatInstant(instant: string, timezone: string) {
-  const options: Intl.DateTimeFormatOptions = {
-    year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
-  };
-  let formatter: Intl.DateTimeFormat;
+import { Temporal } from '@js-temporal/polyfill';
+
+const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const calendarDatePattern = /^\d{4}-\d{2}-\d{2}$/;
+const timestampPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/i;
+
+function calendarDate({ day, month, year }: { day: number; month: number; year: number }) {
+  return `${day} ${months[month - 1]} ${year}`;
+}
+
+export function formatDate(value: string | null | undefined) {
+  if (!value || !calendarDatePattern.test(value)) return '—';
   try {
-    formatter = new Intl.DateTimeFormat(undefined, { ...options, timeZone: timezone });
+    return calendarDate(Temporal.PlainDate.from(value));
   } catch {
-    formatter = new Intl.DateTimeFormat(undefined, { ...options, timeZone: 'UTC' });
+    return '—';
   }
-  return formatter.format(new Date(instant));
+}
+
+export function formatMonth(value: string | null | undefined) {
+  if (!value || !/^\d{4}-(0[1-9]|1[0-2])$/.test(value)) return '—';
+  return `${months[Number(value.slice(5)) - 1]} ${value.slice(0, 4)}`;
+}
+
+export function instantParts(value: string | null | undefined, timezone?: string) {
+  if (!value || !timestampPattern.test(value) || !timezone) return undefined;
+  try {
+    const local = Temporal.Instant.from(value).toZonedDateTimeISO(timezone);
+    const hour = local.hour % 12 || 12;
+    const minute = String(local.minute).padStart(2, '0');
+    return { date: calendarDate(local), time: `${hour}:${minute} ${local.hour < 12 ? 'AM' : 'PM'}` };
+  } catch {
+    return undefined;
+  }
+}
+
+export function formatInstant(value: string | null | undefined, timezone?: string) {
+  const parts = instantParts(value, timezone);
+  return parts ? `${parts.date}, ${parts.time}` : '—';
+}
+
+export function formatAuditDetails(details: Record<string, unknown>, timezone?: string) {
+  return JSON.stringify(details, (_key, value: unknown) => {
+    if (typeof value !== 'string') return value;
+    if (calendarDatePattern.test(value)) return formatDate(value);
+    if (timestampPattern.test(value)) return formatInstant(value, timezone);
+    return value;
+  }, 2);
 }
 
 export function label(value: string | null) {

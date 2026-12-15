@@ -22,6 +22,8 @@ const ALLOWED_TRANSITIONS: Record<ReferralStatus, ReadonlySet<ReferralStatus>> =
   seen: new Set<ReferralStatus>(),
 };
 
+export const referralStatuses = Object.keys(ALLOWED_TRANSITIONS) as ReferralStatus[];
+
 export function canTransitionReferralStatus(
   from: ReferralStatus,
   to: ReferralStatus,

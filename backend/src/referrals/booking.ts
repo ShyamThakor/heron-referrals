@@ -1,4 +1,6 @@
-import { Temporal } from '@js-temporal/polyfill';
+import { ReferralVersionConflict } from './version-conflict.js';
+import type { NotificationEvents } from '../notifications/events.js';
+import { parseReferralInstant } from './instant.js';
 import type { Kysely } from 'kysely';
 import type { AuditService } from '../audit/service.js';
 import type { AuthenticatedUser } from '../auth/types.js';
@@ -38,17 +40,9 @@ export class BookingError extends Error {
 }
 
 function parseAppointment(value: unknown): Date {
-  if (typeof value === 'string'
-    && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::[0-5]\d(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) {
-    try {
-      const date = new Date(Temporal.Instant.from(value).epochMilliseconds);
-      const year = date.getUTCFullYear();
-      if (year >= 1000 && year <= 9999) return date;
-    } catch {
-      // Invalid calendar date or offset.
-    }
-  }
-  throw new BookingError('appointmentAt must be an ISO date and time with an explicit UTC offset', 400);
+  const instant = parseReferralInstant(value);
+  if (!instant) throw new BookingError('appointmentAt must be an ISO date and time with an explicit UTC offset', 400);
+  return instant;
 }
 
 export class BookingService {
@@ -56,6 +50,7 @@ export class BookingService {
     private readonly db: Kysely<Database>,
     private readonly audit: AuditService,
     private readonly now: () => Date = () => new Date(),
+    private readonly notifications?: NotificationEvents,
   ) {}
 
   async listOverdue(organisationId: string, cursor?: unknown) {
@@ -96,11 +91,11 @@ export class BookingService {
     const appointmentAt = parseAppointment(input.appointmentAt);
     return this.db.transaction().execute(async (trx) => {
       const referral = await trx.selectFrom('referrals')
-        .select(['status', 'version', 'urgent_deadline_at'])
+        .select(['status', 'version', 'urgent_deadline_at', 'overdue_notified_at'])
         .where('organisation_id', '=', auth.organisationId).where('id', '=', id)
         .forUpdate().executeTakeFirst();
       if (!referral) throw new BookingError('Referral not found', 404);
-      if (referral.version !== version) throw new BookingError('Referral was modified; reload and try again', 409);
+      if (referral.version !== version) throw new ReferralVersionConflict(referral.version);
       if (!canTransitionReferralStatus(referral.status, 'booked')) {
         throw new BookingError('Referral must be triaged or booked before scheduling an appointment', 409);
       }
@@ -112,7 +107,11 @@ export class BookingService {
         appointment_at: appointmentAt,
       };
       const details = bookingDetails(updated, now);
-      await trx.updateTable('referrals').set({ ...updated, version: version + 1 })
+      const notifyOverdue = this.notifications && referral.status === 'triaged'
+        && !referral.overdue_notified_at && details.bookedAfterDeadline;
+      await trx.updateTable('referrals').set({
+        ...updated, version: version + 1, ...(notifyOverdue ? { overdue_notified_at: now } : {}),
+      })
         .where('organisation_id', '=', auth.organisationId).where('id', '=', id).execute();
       await this.audit.recordForUser(auth, {
         action: referral.status === 'booked' ? 'referral.rebooked' : 'referral.booked',
@@ -121,6 +120,13 @@ export class BookingService {
           bookedAfterDeadline: details.bookedAfterDeadline, appointmentAfterDeadline: details.appointmentAfterDeadline,
         },
       }, trx);
+      if (this.notifications) {
+        const event = { organisationId: auth.organisationId, referralId: id, version: version + 1, at: now };
+        await this.notifications.stateChanged(trx, {
+          ...event, previous: referral.status, status: updated.status, appointmentAt,
+        });
+        if (notifyOverdue) await this.notifications.overdue(trx, event);
+      }
       return { id, status: updated.status, version: version + 1, ...details };
     });
   }

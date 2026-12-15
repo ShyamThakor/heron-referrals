@@ -83,7 +83,14 @@ it('detects committed DDL for a pending migration and ignores recorded migration
   const referralColumns = [{ name: 'referrals', columns: [{ name: 'appointment_at' }] }];
   assert.deepEqual(incompleteHardeningMigrations([deadlines, backfill], referralColumns), [deadlines.name]);
   assert.deepEqual(incompleteHardeningMigrations([{ ...deadlines, executedAt: new Date() }, backfill], referralColumns), []);
-
+  const webhooks = { name: '20261215000600_create_webhook_subscriptions' };
+  const deliveries = { name: '20261215000700_create_notification_deliveries' };
+  const overdue = { name: '20261215000800_index_overdue_notifications' };
+  assert.deepEqual(incompleteHardeningMigrations([webhooks, deliveries, overdue], [
+    { name: 'webhook_subscriptions', columns: [] },
+    { name: 'notification_deliveries', columns: [] },
+    { name: 'referrals', columns: [{ name: 'notification_overdue_due' }] },
+  ]), [webhooks.name, deliveries.name, overdue.name]);
 });
 
 it('requires recorded completion of every hardening migration before serving traffic or consuming jobs', () => {
@@ -92,6 +99,14 @@ it('requires recorded completion of every hardening migration before serving tra
     '20261214231000_guard_patient_creation', '20261214232000_add_extraction_leases',
     '20261214233000_preserve_submission_rounds', '20261215000100_add_referral_field_confirmation',
     '20261215000200_add_referral_booking_deadlines', '20261215000300_backfill_referral_deadlines',
+    '20261215000400_create_partner_api_keys', '20261215000500_add_partner_attendance',
+    '20261215000600_create_webhook_subscriptions', '20261215000700_create_notification_deliveries',
+    '20261215000800_index_overdue_notifications', '20261215000900_enable_live_delivery',
+    '20261215001000_create_csv_exports', '20261215001100_index_referral_received_reports',
+    '20261215001200_add_user_session_revision',
+    '20261215001300_index_login_email',
+    '20261215001400_add_reviewed_patient_identity',
+    '20261215001500_add_triage_note_round',
   ]);
   assert.deepEqual(missingCutoverMigrations(required.slice(0, -1)), required.slice(-1));
   assert.deepEqual(missingCutoverMigrations(required), []);

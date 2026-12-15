@@ -1,3 +1,5 @@
+import type { CsvExportsTable } from '../exports/types.js';
+import type { NotificationDeliveriesTable, WebhookSubscriptionsTable } from '../notifications/types.js';
 import type { ColumnType, Generated } from 'kysely';
 import type { TriageEvaluationResult, TriageRuleDefinition } from '../triage/rules-engine.js';
 
@@ -51,6 +53,7 @@ export interface UsersTable {
   role: UserRole;
   timezone: string;
   is_active: Generated<boolean>;
+  session_revision: Generated<number>;
   created_at: Generated<Date>;
   updated_at: Generated<Date>;
 }
@@ -89,15 +92,36 @@ export interface PatientsTable {
   updated_at: Generated<Date>;
 }
 
+export type PartnerKeyScope = 'read-only' | 'read-write';
+
+export interface PartnerApiKeysTable {
+  id: string;
+  organisation_id: string;
+  secret_hash: Buffer;
+  scope: PartnerKeyScope;
+  created_at: Date;
+  expires_at: Date | null;
+  revoked_at: Date | null;
+}
+
+export interface ReviewedPatientIdentity {
+  fullName: string | null;
+  dateOfBirth: string | null;
+  clinicMrn: string | null;
+}
+
 export interface ReferralsTable {
   id: string;
   organisation_id: string;
   patient_id: string | null;
+  reviewed_patient_identity: ColumnType<ReviewedPatientIdentity | string | null, string | null | undefined, string | null>;
   status: Generated<ReferralStatus>;
   received_at: Generated<Date>;
   urgent_deadline_at: Date | null;
   booked_at: Date | null;
   appointment_at: Date | null;
+  seen_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+  appointment_reference: ColumnType<string | null, string | null | undefined, string | null>;
   referring_practice: string | null;
   referring_doctor: string | null;
   letter_date: Date | string | null;
@@ -233,12 +257,17 @@ export interface TriageNotesTable {
   referral_id: string;
   author_user_id: string;
   note_text: string;
+  submission_round: Generated<number | null>;
   created_at: Generated<Date>;
   updated_at: Generated<Date>;
 }
 
 export interface Database {
   organisations: OrganisationsTable;
+  csv_exports: CsvExportsTable;
+  notification_deliveries: NotificationDeliveriesTable;
+  webhook_subscriptions: WebhookSubscriptionsTable;
+  partner_api_keys: PartnerApiKeysTable;
   users: UsersTable;
   organisation_settings: OrganisationSettingsTable;
   audit_logs: AuditLogsTable;
@@ -247,7 +276,10 @@ export interface Database {
     organisation_id: string;
     identity_key: string;
   };
-  referrals: ReferralsTable;
+  referrals: ReferralsTable & {
+    overdue_notified_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    notification_overdue_due: ColumnType<Date | null, never, never>;
+  };
   referral_documents: ReferralDocumentsTable;
   referral_extractions: ReferralExtractionsTable;
   triage_rules: TriageRulesTable;

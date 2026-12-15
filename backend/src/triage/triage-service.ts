@@ -1,3 +1,6 @@
+import { referralReviewerIds, referralStaffNames } from '../referrals/detail-fields.js';
+import { ReferralVersionConflict } from '../referrals/version-conflict.js';
+import type { NotificationEvents } from '../notifications/events.js';
 import { deadlineFromReceipt } from '../referrals/booking.js';
 import { randomUUID } from 'node:crypto';
 import type { Kysely } from 'kysely';
@@ -8,6 +11,7 @@ import type {
   ReferralStatus,
   SubmissionSnapshot,
   TriageDecisionType,
+  TriageEligibleGroup,
 } from '../db/types.js';
 import { canReadReferral, isUserEligibleForTriage, isWaitingForUser } from '../referrals/access.js';
 import { assertValidReferralTransition } from '../referrals/workflow.js';
@@ -40,7 +44,7 @@ function checkReferralPrecondition(referral: { version: number; submission_round
     throw new TriageError('expectedVersion and expectedSubmissionRound must be valid integers', 400);
   }
   if (referral.version !== input.expectedVersion || referral.submission_round !== input.expectedSubmissionRound) {
-    throw new TriageError('Referral version or submission round changed; reload and try again', 409);
+    throw new ReferralVersionConflict(referral.version);
   }
 }
 
@@ -49,6 +53,7 @@ export class TriageService {
     private readonly db: Kysely<Database>,
     private readonly ruleService: TriageRuleService,
     private readonly auditService: AuditService,
+    private readonly notifications?: NotificationEvents,
   ) {}
 
   async submitForTriage(auth: AuthenticatedUser, referralId: string, input: ReferralPrecondition) {
@@ -202,6 +207,19 @@ export class TriageService {
         trx,
       );
 
+      if (this.notifications) {
+        const event = { organisationId: auth.organisationId, referralId, version: referral.version + 1, at: now };
+        await this.notifications.stateChanged(trx, { ...event, previous: referral.status, status: nextStatus });
+        if (isAutoReject) {
+          await this.notifications.triageOutcome(trx, { ...event, round: nextRound, submitter: auth.userId, status: 'rejected' });
+        } else {
+          await this.notifications.triageRequested(trx, {
+            ...event, round: nextRound, submitter: auth.userId,
+            group: evaluation.eligibleGroup, eligibleIds: evaluation.eligibleUserIds,
+          });
+        }
+      }
+
       return {
         referralId,
         status: nextStatus,
@@ -231,7 +249,7 @@ export class TriageService {
           .where('organisation_id', '=', auth.organisationId)
           .where('referral_id', '=', referralId)
           .orderBy('decided_at').orderBy('id').execute(),
-        trx.selectFrom('audit_logs').select(['details', 'created_at', 'actor_user_id'])
+        trx.selectFrom('audit_logs').select(['action', 'details', 'created_at', 'actor_user_id'])
           .where('organisation_id', '=', auth.organisationId)
           .where('entity_type', '=', 'referral')
           .where('entity_id', '=', referralId)
@@ -254,6 +272,13 @@ export class TriageService {
       const numbers = new Set([...submissionsByRound.keys(), ...legacyEvents.keys(), ...decisionsByRound.keys()]);
       if (referral.submission_round > 0) numbers.add(referral.submission_round);
 
+      const names = await referralStaffNames(trx, auth.organisationId, [
+        referral.submitted_by_user_id,
+        ...submissions.map((item) => item.submitted_by_user_id),
+        ...submissionEvents.map((item) => item.actor_user_id),
+        ...decisions.map((item) => item.decided_by_user_id),
+      ]);
+
       return {
         referralId,
         currentSubmissionRound: referral.submission_round,
@@ -265,10 +290,13 @@ export class TriageService {
           const isCurrent = round === referral.submission_round;
           const roundDecisions = decisionsByRound.get(round) ?? [];
           const legacyStatus = event?.details.status;
+          const submitter = submission?.submitted_by_user_id ?? event?.actor_user_id ?? (isCurrent ? referral.submitted_by_user_id : null);
           return {
             submissionRound: round,
             submittedAt: submission?.submitted_at ?? event?.created_at ?? (isCurrent ? referral.submitted_at : null),
-            submittedByUserId: submission?.submitted_by_user_id ?? event?.actor_user_id ?? (isCurrent ? referral.submitted_by_user_id : null),
+            submittedByUserId: submitter,
+            submittedByName: submitter ? names.get(submitter) ?? null : null,
+            submissionAction: event?.action ?? null,
             decidingRuleId: snapshot?.evaluation.matchedRuleId ?? (snapshot || !isCurrent ? null : referral.deciding_rule_id),
             decidingRuleName: snapshot?.evaluation.matchedRuleName
               ?? (typeof event?.details.decidingRuleName === 'string' ? event.details.decidingRuleName : null)
@@ -288,6 +316,7 @@ export class TriageService {
               id: decision.id,
               decision: decision.decision,
               decidedByUserId: decision.decided_by_user_id,
+              decidedByName: names.get(decision.decided_by_user_id) ?? null,
               decidedAt: decision.decided_at,
               comment: auth.role === 'coordinator' && decision.decision === 'accept' ? null : decision.comment,
             })),
@@ -343,7 +372,7 @@ export class TriageService {
   async recordDecision(
     auth: AuthenticatedUser,
     referralId: string,
-    input: { decision: TriageDecisionType; submissionRound: number; comment?: string | null },
+    input: { decision: TriageDecisionType; submissionRound: number; expectedVersion?: number; comment?: string | null },
   ) {
     if (
       input.decision !== 'accept' &&
@@ -380,10 +409,6 @@ export class TriageService {
         throw new TriageError('Referral not found', 404);
       }
 
-      if (referral.submission_round !== input.submissionRound) {
-        throw new TriageError('Submission round has changed; reload and try again', 409);
-      }
-
       if (referral.status !== 'awaiting_triage') {
         throw new TriageError(
           `Cannot triage referral in "${referral.status}" state`,
@@ -403,6 +428,11 @@ export class TriageService {
           'You are not eligible to triage this referral',
           403,
         );
+      }
+
+      if (referral.submission_round !== input.submissionRound ||
+        (input.expectedVersion !== undefined && referral.version !== input.expectedVersion)) {
+        throw new ReferralVersionConflict(referral.version);
       }
 
       const now = new Date();
@@ -474,17 +504,13 @@ export class TriageService {
         if (acceptCount >= required) {
           assertValidReferralTransition(referral.status, 'triaged');
           nextStatus = 'triaged';
-          await trx
-            .updateTable('referrals')
-            .set({
-              status: 'triaged',
-              triaged_at: now,
-              version: referral.version + 1,
-            })
-            .where('id', '=', referralId)
-            .where('organisation_id', '=', auth.organisationId)
-            .execute();
         }
+        await trx.updateTable('referrals')
+          .set({ status: nextStatus, version: referral.version + 1,
+            ...(nextStatus === 'triaged' ? { triaged_at: now } : {}) })
+          .where('id', '=', referralId)
+          .where('organisation_id', '=', auth.organisationId)
+          .execute();
       }
 
       await this.auditService.recordForUser(
@@ -504,6 +530,21 @@ export class TriageService {
         trx,
       );
 
+      if (nextStatus === referral.status) {
+        await this.notifications?.referralChanged(trx, {
+          organisationId: auth.organisationId, referralId, at: now, version: referral.version + 1,
+        });
+      }
+      if (this.notifications && nextStatus !== referral.status) {
+        const event = { organisationId: auth.organisationId, referralId, version: referral.version + 1, at: now };
+        await this.notifications.stateChanged(trx, { ...event, previous: referral.status, status: nextStatus });
+        if (nextStatus === 'rejected' || nextStatus === 'on_hold') {
+          await this.notifications.triageOutcome(trx, {
+            ...event, round: referral.submission_round, submitter: referral.submitted_by_user_id, status: nextStatus,
+          });
+        }
+      }
+
       return {
         decisionId,
         decision: input.decision,
@@ -512,92 +553,106 @@ export class TriageService {
     });
   }
 
+  private async reassignmentReferral(trx: Kysely<Database>, auth: AuthenticatedUser, referralId: string, write: boolean) {
+    if (auth.role !== 'admin') throw new TriageError('Insufficient permissions', 403);
+    const query = trx.selectFrom('referrals')
+      .select(['id', 'status', 'version', 'submitted_by_user_id', 'submission_round', 'required_acceptances',
+        'eligible_group', 'eligible_user_ids_json'])
+      .where('id', '=', referralId).where('organisation_id', '=', auth.organisationId);
+    const referral = await (write ? query.forUpdate() : query.forShare()).executeTakeFirst();
+    if (!referral) throw new TriageError('Referral not found', 404);
+    return referral;
+  }
+
+  private async reassignmentContext(
+    trx: Kysely<Database>, organisationId: string,
+    referral: { id: string; submission_round: number; submitted_by_user_id: string | null; required_acceptances: number | null },
+  ) {
+    const decisions = await trx.selectFrom('triage_decisions').select(['decided_by_user_id', 'decision'])
+      .where('organisation_id', '=', organisationId).where('referral_id', '=', referral.id)
+      .where('submission_round', '=', referral.submission_round).execute();
+    const alreadyDecided = new Set(decisions.map(({ decided_by_user_id }) => decided_by_user_id));
+    const remainingVotes = Math.max(0, (referral.required_acceptances ?? 1) -
+      decisions.filter(({ decision }) => decision === 'accept').length);
+    const users = await trx.selectFrom('users').select(['id', 'name', 'email', 'role'])
+      .where('organisation_id', '=', organisationId).where('is_active', '=', true)
+      .where('role', 'in', ['clinician', 'admin']).orderBy('name').orderBy('id').forShare().execute();
+    return {
+      alreadyDecided, remainingVotes,
+      candidates: users.filter(({ id }) => id !== referral.submitted_by_user_id && !alreadyDecided.has(id)),
+    };
+  }
+
+  async getReassignmentOptions(auth: AuthenticatedUser, referralId: string) {
+    return this.db.transaction().execute(async (trx) => {
+      const referral = await this.reassignmentReferral(trx, auth, referralId, false);
+      if (referral.status !== 'awaiting_triage') throw new TriageError('Only referrals awaiting triage can be reassigned', 409);
+      const { candidates, remainingVotes } = await this.reassignmentContext(trx, auth.organisationId, referral);
+      return { candidates, remainingVotes, version: referral.version, submissionRound: referral.submission_round };
+    });
+  }
+
   async reassignTriage(
     auth: AuthenticatedUser,
     referralId: string,
     eligibleUserIds: string[],
     input: ReferralPrecondition,
+    eligibleGroup: TriageEligibleGroup = 'named_users',
   ) {
-    if (!Array.isArray(eligibleUserIds) || eligibleUserIds.some((id) => typeof id !== 'string' || id.length > 36)) {
+    if (!['named_users', 'all_clinicians', 'all_admins'].includes(eligibleGroup)) {
+      throw new TriageError('Invalid reviewer group', 400);
+    }
+    if (!Array.isArray(eligibleUserIds) ||
+        eligibleUserIds.some((id) => typeof id !== 'string' || !id.trim() || id.length > 36)) {
       throw new TriageError('eligibleUserIds must be an array of user IDs', 400);
     }
-    const uniqueIds = [...new Set(eligibleUserIds.map((id) => id.trim()).filter(Boolean))];
-    if (uniqueIds.length === 0) {
-      throw new TriageError('eligibleUserIds must be non-empty', 400);
+    const ids = [...new Set(eligibleUserIds.map((id) => id.trim()))];
+    if ((eligibleGroup === 'named_users') !== (ids.length > 0)) {
+      throw new TriageError('Select one or more named reviewers, or select a reviewer group without user IDs', 400);
     }
 
     return this.db.transaction().execute(async (trx) => {
-      const referral = await trx
-        .selectFrom('referrals')
-        .select(['id', 'status', 'version', 'submitted_by_user_id', 'submission_round', 'required_acceptances'])
-        .where('id', '=', referralId)
-        .where('organisation_id', '=', auth.organisationId)
-        .forUpdate()
-        .executeTakeFirst();
-
-      if (!referral) {
-        throw new TriageError('Referral not found', 404);
-      }
+      const referral = await this.reassignmentReferral(trx, auth, referralId, true);
       checkReferralPrecondition(referral, input);
-      if (referral.status !== 'awaiting_triage') {
-        throw new TriageError(
-          'Only referrals awaiting triage can be reassigned',
-          409,
-        );
+      if (referral.status !== 'awaiting_triage') throw new TriageError('Only referrals awaiting triage can be reassigned', 409);
+
+      const { candidates, remainingVotes, alreadyDecided } = await this.reassignmentContext(trx, auth.organisationId, referral);
+      const selected = candidates.filter(({ id, role }) => isUserEligibleForTriage(id, role, eligibleGroup, ids));
+      if (eligibleGroup === 'named_users' && selected.length !== ids.length) {
+        throw new TriageError('Named reviewers must be active, eligible staff in the same organisation who have not voted', 400);
+      }
+      if (selected.length < remainingVotes) {
+        throw new TriageError('Reassignment must provide enough eligible reviewers to complete triage', 400);
       }
 
-      const validUsers = await trx
-        .selectFrom('users')
-        .select('id')
-        .where('organisation_id', '=', auth.organisationId)
-        .where('is_active', '=', true)
-        .where('role', 'in', ['clinician', 'admin'])
-        .where('id', 'in', uniqueIds)
-        .execute();
+      const beforeIds = referralReviewerIds(referral.eligible_user_ids_json);
+      const beforeNames = await referralStaffNames(trx, auth.organisationId, beforeIds);
+      const at = new Date();
+      const version = referral.version + 1;
+      await trx.updateTable('referrals').set({
+        eligible_group: eligibleGroup,
+        eligible_user_ids_json: eligibleGroup === 'named_users' ? JSON.stringify(ids) : null,
+        version,
+      }).where('id', '=', referralId).where('organisation_id', '=', auth.organisationId).execute();
 
-      if (validUsers.length !== uniqueIds.length) {
-        throw new TriageError(
-          'All reassigned users must be active clinicians or admins in the same organisation',
-          400,
-        );
-      }
-
-      const roundDecisions = await trx.selectFrom('triage_decisions')
-        .select(['decided_by_user_id', 'decision'])
-        .where('organisation_id', '=', auth.organisationId)
-        .where('referral_id', '=', referralId)
-        .where('submission_round', '=', referral.submission_round)
-        .execute();
-      const priorAccepts = roundDecisions.filter((decision) => decision.decision === 'accept').length;
-      const alreadyDecided = new Set(roundDecisions.map((decision) => decision.decided_by_user_id));
-      const available = uniqueIds.filter((id) => id !== referral.submitted_by_user_id && !alreadyDecided.has(id)).length;
-      if (uniqueIds.includes(referral.submitted_by_user_id ?? '') || priorAccepts + available < (referral.required_acceptances ?? 1)) {
-        throw new TriageError('Reassignment must provide enough eligible voters to complete triage', 400);
-      }
-
-      await trx
-        .updateTable('referrals')
-        .set({
-          eligible_group: 'named_users',
-          eligible_user_ids_json: JSON.stringify(uniqueIds),
-          version: referral.version + 1,
-        })
-        .where('id', '=', referralId)
-        .where('organisation_id', '=', auth.organisationId)
-        .execute();
-
-      await this.auditService.recordForUser(
-        auth,
-        {
-          action: 'referral.triage_reassigned',
-          entityType: 'referral',
-          entityId: referralId,
-          details: { eligibleUserCount: uniqueIds.length },
+      await this.auditService.recordForUser(auth, {
+        action: 'referral.triage_reassigned', entityType: 'referral', entityId: referralId, createdAt: at,
+        details: {
+          submissionRound: referral.submission_round,
+          previousAssignment: { group: referral.eligible_group, userIds: beforeIds,
+            reviewerNames: beforeIds.flatMap((id) => beforeNames.get(id) ?? []) },
+          newAssignment: { group: eligibleGroup, userIds: ids,
+            reviewerNames: eligibleGroup === 'named_users' ? selected.map(({ name }) => name) : [] },
         },
-        trx,
-      );
+      }, trx);
 
-      return { referralId, eligibleUserIds: uniqueIds };
+      const event = { organisationId: auth.organisationId, referralId, version, at };
+      await this.notifications?.triageRequested(trx, {
+        ...event, round: referral.submission_round, submitter: referral.submitted_by_user_id,
+        group: eligibleGroup, eligibleIds: ids, alreadyDecided,
+      });
+      await this.notifications?.referralChanged(trx, event);
+      return { referralId, eligibleGroup, eligibleUserIds: ids, version };
     });
   }
 
@@ -624,7 +679,7 @@ export class TriageService {
 
       const notes = await trx
         .selectFrom('triage_notes')
-        .select(['id', 'referral_id', 'author_user_id', 'note_text', 'created_at', 'updated_at'])
+        .select(['id', 'referral_id', 'author_user_id', 'note_text', 'created_at', 'updated_at', 'submission_round'])
         .where('organisation_id', '=', auth.organisationId)
         .where('referral_id', '=', referralId)
         .orderBy('created_at', 'asc')
@@ -637,10 +692,14 @@ export class TriageService {
         details: { noteCount: notes.length },
       }, trx);
 
+      const names = await referralStaffNames(trx, auth.organisationId, notes.map((n) => n.author_user_id));
       return notes.map((n) => ({
         id: n.id,
         referralId: n.referral_id,
         authorUserId: n.author_user_id,
+        canEdit: n.author_user_id === auth.userId,
+        submissionRound: n.submission_round ?? null,
+        authorName: names.get(n.author_user_id) ?? null,
         noteText: n.note_text,
         createdAt: n.created_at,
         updatedAt: n.updated_at,
@@ -652,6 +711,7 @@ export class TriageService {
     auth: AuthenticatedUser,
     referralId: string,
     noteText: string,
+    edit?: { id: string; expectedUpdatedAt: string },
   ) {
     if (auth.role !== 'clinician' && auth.role !== 'admin') {
       throw new TriageError('Insufficient permissions', 403);
@@ -661,8 +721,8 @@ export class TriageService {
       throw new TriageError('noteText must contain 1 to 65535 bytes', 400);
     }
 
-    const id = randomUUID();
-    const now = new Date();
+    const id = edit?.id ?? randomUUID();
+    let now = new Date();
 
     await this.db.transaction().execute(async (trx) => {
       const referral = await trx
@@ -681,23 +741,31 @@ export class TriageService {
         throw new TriageError('You do not have access to this referral', 403);
       }
 
-      await trx
-        .insertInto('triage_notes')
-        .values({
-          id,
-          organisation_id: auth.organisationId,
-          referral_id: referralId,
-          author_user_id: auth.userId,
-          note_text: trimmed,
-          created_at: now,
-          updated_at: now,
-        })
-        .execute();
+      if (edit) {
+        const query = trx.selectFrom('triage_notes').select(['updated_at'])
+          .where('organisation_id', '=', auth.organisationId).where('referral_id', '=', referralId)
+          .where('id', '=', id).where('author_user_id', '=', auth.userId);
+        const note = await query.forUpdate().executeTakeFirst();
+        if (!note) throw new TriageError('Triage note not found', 404);
+        if (note.updated_at.toISOString() !== edit.expectedUpdatedAt) {
+          throw new TriageError('The note has changed. Reopen private notes and review the latest version.', 409);
+        }
+        now = new Date(Math.max(now.getTime(), note.updated_at.getTime() + 1));
+        await trx.updateTable('triage_notes').set({ note_text: trimmed, updated_at: now })
+          .where('organisation_id', '=', auth.organisationId).where('referral_id', '=', referralId)
+          .where('id', '=', id).where('author_user_id', '=', auth.userId).execute();
+      } else {
+        await trx.insertInto('triage_notes').values({
+          id, organisation_id: auth.organisationId, referral_id: referralId,
+          author_user_id: auth.userId, note_text: trimmed, submission_round: referral.submission_round || null,
+          created_at: now, updated_at: now,
+        }).execute();
+      }
 
       await this.auditService.recordForUser(
         auth,
         {
-          action: 'triage_note.created',
+          action: edit ? 'triage_note.updated' : 'triage_note.created',
           entityType: 'referral',
           entityId: referralId,
           details: { noteId: id },
@@ -705,6 +773,9 @@ export class TriageService {
         },
         trx,
       );
+      await this.notifications?.referralChanged(trx, {
+        organisationId: auth.organisationId, referralId, at: now, version: referral.version, clinicalOnly: true,
+      });
     });
 
     return {
@@ -712,7 +783,7 @@ export class TriageService {
       referralId,
       authorUserId: auth.userId,
       noteText: trimmed,
-      createdAt: now,
+      ...(edit ? {} : { createdAt: now }),
       updatedAt: now,
     };
   }

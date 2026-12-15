@@ -10,6 +10,7 @@ export interface SessionData {
   email: string;
   name: string;
   timezone: string;
+  userRevision?: number;
   createdAt: string;
   expiresAt: string;
 }
@@ -21,6 +22,7 @@ export interface CreateSessionInput {
   email: string;
   name: string;
   timezone: string;
+  userRevision?: number;
 }
 
 export interface SessionStore {
@@ -51,6 +53,7 @@ export class RedisSessionStore implements SessionStore {
       email: input.email,
       name: input.name,
       timezone: input.timezone,
+      userRevision: input.userRevision,
       createdAt: new Date(now).toISOString(),
       expiresAt: new Date(now + ttlSeconds * 1000).toISOString(),
     };

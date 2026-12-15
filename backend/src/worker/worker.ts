@@ -1,9 +1,13 @@
+import { CsvExportService } from '../exports/service.js';
+import { startCsvExportWorker } from '../exports/runtime.js';
+import { NotificationEvents } from '../notifications/events.js';
+import { startNotificationWorker } from '../notifications/runtime.js';
 import { safeErrorContext, safeUuid } from '../infrastructure/safe-errors.js';
 import { Worker } from 'bullmq';
 import { Redis } from 'ioredis';
 import { auditService } from '../audit/instance.js';
 import { database } from '../config/database.js';
-import { loadStorageConfig } from '../config/storage.js';
+import type { StorageConfig } from '../config/storage.js';
 import { processReferralExtractionJob } from '../extraction/processor.js';
 import { RECOVERY_INTERVAL_MS, recoverStalePendingDocuments } from '../extraction/recovery.js';
 import {
@@ -14,8 +18,10 @@ import {
 } from '../queue/referral-extraction.js';
 import { S3StorageService } from '../storage/s3.js';
 
-export async function startWorker(): Promise<void> {
-  const storageService = new S3StorageService(loadStorageConfig());
+export async function startWorker(storageConfig: StorageConfig): Promise<void> {
+  const storageService = new S3StorageService(storageConfig);
+  await storageService.ensureBucketExists();
+  const notifications = new NotificationEvents(true);
   const recoveryQueue = new BullMqReferralExtractionQueue();
   const connection = new Redis({
     host: process.env.REDIS_HOST ?? 'redis',
@@ -36,6 +42,7 @@ export async function startWorker(): Promise<void> {
           db: database,
           storageService,
           auditService,
+          notifications,
         });
         return;
       }
@@ -52,6 +59,8 @@ export async function startWorker(): Promise<void> {
     });
   });
   await worker.waitUntilReady();
+  const stopNotifications = await startNotificationWorker(connection);
+  const stopExports = await startCsvExportWorker(connection, new CsvExportService(database, storageService));
   console.log('Worker mode ready; BullMQ is connected.');
 
   let recoveryInProgress: Promise<void> | undefined;
@@ -75,8 +84,7 @@ export async function startWorker(): Promise<void> {
     }
     stopping = true;
     clearInterval(recoveryTimer);
-    void worker
-      .close()
+    void Promise.all([worker.close(), stopNotifications(), stopExports()])
       .then(async () => {
         await recoveryInProgress;
         await Promise.all([recoveryQueue.close(), connection.quit(), database.destroy()]);

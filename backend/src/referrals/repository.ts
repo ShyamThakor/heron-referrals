@@ -1,3 +1,4 @@
+import type { NotificationEvents } from '../notifications/events.js';
 import type { Kysely } from 'kysely';
 import type { AuditService } from '../audit/service.js';
 import type { AuthenticatedUser } from '../auth/types.js';
@@ -27,7 +28,8 @@ export interface CreatedReferralDocumentRecord {
 }
 
 export interface CreateReferralWithDocumentInput {
-  auth: AuthenticatedUser;
+  auth: AuthenticatedUser | { organisationId: string; partnerKeyId: string };
+  externalReference?: string;
   referralId: string;
   documentId: string;
   originalFilename: string;
@@ -52,7 +54,7 @@ export interface ReferralUploadRepository {
 export class KyselyReferralUploadRepository
   implements ReferralUploadRepository
 {
-  constructor(private readonly db: Kysely<Database>) {}
+  constructor(private readonly db: Kysely<Database>, private readonly notifications?: NotificationEvents) {}
 
   async createWithDocumentAndAudit(
     input: CreateReferralWithDocumentInput,
@@ -65,6 +67,7 @@ export class KyselyReferralUploadRepository
           id: input.referralId,
           organisation_id: input.auth.organisationId,
           patient_id: null,
+          external_reference: input.externalReference ?? null,
           status: 'received',
           received_at: input.uploadedAt,
           version: 1,
@@ -88,21 +91,32 @@ export class KyselyReferralUploadRepository
         })
         .execute();
 
-      await auditService.recordForUser(
-        input.auth,
-        {
-          action: 'referral.uploaded',
-          entityType: 'referral',
-          entityId: input.referralId,
-          details: {
-            documentId: input.documentId,
-            mimeType: input.mimeType,
-            fileSizeBytes: input.fileSizeBytes,
-          },
-          createdAt: input.uploadedAt,
+      const event = {
+        action: 'referral.uploaded',
+        entityType: 'referral',
+        entityId: input.referralId,
+        details: {
+          documentId: input.documentId,
+          mimeType: input.mimeType,
+          fileSizeBytes: input.fileSizeBytes,
         },
-        trx,
-      );
+        createdAt: input.uploadedAt,
+      };
+      if ('partnerKeyId' in input.auth) {
+        await auditService.record({
+          ...event,
+          organisationId: input.auth.organisationId,
+          actorUserId: null,
+          details: { ...event.details, partnerKeyId: input.auth.partnerKeyId },
+        }, trx);
+      } else {
+        await auditService.recordForUser(input.auth, event, trx);
+      }
+
+      await this.notifications?.stateChanged(trx, {
+        organisationId: input.auth.organisationId, referralId: input.referralId,
+        version: 1, at: input.uploadedAt, previous: null, status: 'received',
+      });
 
       return {
         referral: {

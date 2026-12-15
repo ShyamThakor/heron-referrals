@@ -1,3 +1,4 @@
+import { sendReferralVersionConflict } from './version-conflict.js';
 import type { RequestHandler, Router } from 'express';
 import { getAuthenticatedUser, requireRoles } from '../auth/middleware.js';
 import { BookingError, type BookingService } from './booking.js';
@@ -17,6 +18,7 @@ export function registerBookingRoutes(router: Router, authenticate: RequestHandl
       const referral = await service.book(getAuthenticatedUser(req), String(req.params.id), req.body ?? {});
       res.json({ referral });
     } catch (error) {
+      if (sendReferralVersionConflict(error, res)) return;
       if (!(error instanceof BookingError)) throw error;
       res.status(error.statusCode).json({ error: error.message });
     }

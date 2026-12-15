@@ -20,6 +20,7 @@ export async function findUserByIdAndOrganisation(
       'name',
       'timezone',
       'is_active',
+      'session_revision',
     ])
     .where('id', '=', userId)
     .where('organisation_id', '=', organisationId)
@@ -28,11 +29,8 @@ export async function findUserByIdAndOrganisation(
   return user ?? null;
 }
 
-export async function findUserByOrganisationAndEmail(
-  organisationId: string,
-  email: string,
-): Promise<LoginUserRecord | null> {
-  const user = await database
+export function findLoginCandidatesByEmail(email: string, limit: number): Promise<LoginUserRecord[]> {
+  return database
     .selectFrom('users')
     .select([
       'id',
@@ -42,13 +40,12 @@ export async function findUserByOrganisationAndEmail(
       'name',
       'timezone',
       'is_active',
+      'session_revision',
       'password_hash',
     ])
-    .where('organisation_id', '=', organisationId)
     .where('email', '=', email)
-    .executeTakeFirst();
-
-  return user ?? null;
+    .limit(limit)
+    .execute();
 }
 
 export type { UserRole };

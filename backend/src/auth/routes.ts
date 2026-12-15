@@ -12,10 +12,7 @@ export interface AuthRouterDependencies {
   authConfig: AuthConfig;
   sessionStore: SessionStore;
   authenticate: RequestHandler;
-  findUserByOrganisationAndEmail: (
-    organisationId: string,
-    email: string,
-  ) => Promise<LoginUserRecord | null>;
+  findLoginCandidatesByEmail: (email: string, limit: number) => Promise<LoginUserRecord[]>;
 }
 
 function asNonEmptyString(value: unknown): string | null {
@@ -26,42 +23,42 @@ function asNonEmptyString(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+const MAX_LOGIN_CANDIDATES = 4;
+
 export function createAuthRouter(dependencies: AuthRouterDependencies): Router {
   const router = Router();
 
   router.post('/login', async (request, response, next) => {
     try {
       const body = request.body as Record<string, unknown> | undefined;
-      const organisationId = asNonEmptyString(body?.organisationId);
       const email = asNonEmptyString(body?.email)?.toLowerCase() ?? null;
       const password =
         typeof body?.password === 'string' && body.password.length > 0
           ? body.password
           : null;
 
-      if (!organisationId || !email || !password) {
+      if (!email || !password) {
         response.status(400).json({
-          error: 'organisationId, email, and password are required',
+          error: 'Email and password are required',
         });
         return;
       }
 
-      const user = await dependencies.findUserByOrganisationAndEmail(
-        organisationId,
-        email,
-      );
-      if (!user) {
-        await consumePasswordVerificationTiming(password);
+      const candidates = await dependencies.findLoginCandidatesByEmail(email, MAX_LOGIN_CANDIDATES + 1);
+      const matches: LoginUserRecord[] = [];
+      // Fail closed on overflow. Never authenticate against a partial account list.
+      // Dummy checks keep the number of scrypt operations independent of candidate count.
+      for (let index = 0; index < MAX_LOGIN_CANDIDATES; index++) {
+        const candidate = candidates.length <= MAX_LOGIN_CANDIDATES ? candidates[index] : undefined;
+        if (!candidate) await consumePasswordVerificationTiming(password);
+        else if (await verifyPassword(password, candidate.password_hash)) matches.push(candidate);
+      }
+      if (matches.length !== 1) {
         response.status(401).json({ error: 'Invalid credentials' });
         return;
       }
 
-      const passwordValid = await verifyPassword(password, user.password_hash);
-      if (!passwordValid) {
-        response.status(401).json({ error: 'Invalid credentials' });
-        return;
-      }
-
+      const [user] = matches;
       if (!Boolean(user.is_active)) {
         response.status(403).json({ error: 'User account is inactive' });
         return;
@@ -75,6 +72,7 @@ export function createAuthRouter(dependencies: AuthRouterDependencies): Router {
           email: user.email,
           name: user.name,
           timezone: user.timezone,
+          ...(user.session_revision ? { userRevision: user.session_revision } : {}),
         },
         dependencies.authConfig.sessionTtlSeconds,
       );

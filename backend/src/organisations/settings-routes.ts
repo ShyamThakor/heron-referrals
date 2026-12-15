@@ -4,7 +4,19 @@ import { OrganisationSettingsError, type OrganisationSettingsService } from './s
 
 export function createOrganisationSettingsRouter(authenticate: RequestHandler, service: OrganisationSettingsService) {
   const router = Router();
-  router.use(authenticate, requireRoles('admin'));
+  router.use(authenticate);
+
+  router.get('/timezone', requireRoles('admin', 'coordinator', 'clinician'), async (req, res) => {
+    const timezone = await service.getTimezone(getAuthenticatedUser(req).organisationId);
+    res.set('Cache-Control', 'no-store');
+    if (timezone === null) {
+      res.status(503).json({ error: 'Organisation timezone is unavailable' });
+      return;
+    }
+    res.json({ timezone });
+  });
+
+  router.use(requireRoles('admin'));
 
   router.get('/', async (req, res) => {
     res.json({ settings: await service.get(getAuthenticatedUser(req).organisationId) });

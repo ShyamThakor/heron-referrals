@@ -6,13 +6,16 @@ import type { AuthenticatedUser } from '../../src/auth/types.js';
 type Row = Record<string, any>;
 type Tables = Partial<Record<keyof Database, Row[]>>;
 type Predicate = (row: Row) => boolean;
-type QueryMode = 'select' | 'insert' | 'update';
+type QueryMode = 'select' | 'insert' | 'update' | 'delete';
 
 function compare(key: string, operator: string, expected: any): Predicate {
   return (row) => {
     const value = row[key];
     switch (operator) {
-      case '=': return value instanceof Date && expected instanceof Date ? +value === +expected : value === expected;
+      case '=':
+        if (value instanceof Uint8Array && expected instanceof Uint8Array) return Buffer.from(value).equals(expected);
+        return value instanceof Date && expected instanceof Date ? +value === +expected : value === expected;
+      case '>=': return value != null && value >= expected;
       case 'is': return (value ?? null) === expected;
       case 'in': return expected.includes(value);
       case '<=': return value != null && value <= expected;
@@ -42,7 +45,12 @@ export class TestDatabase {
   readonly locks: string[] = [];
   private nextLock = Promise.resolve();
 
-  constructor(private tables: Tables = {}) {
+  constructor(
+    private tables: Tables = {},
+    private readonly beforeInsert?: (table: keyof Database, rows: Row[]) => void,
+    private readonly afterSelect?: (table: keyof Database, count: number) => void,
+    private readonly beforeDelete?: (table: keyof Database, rows: Row[]) => void | bigint,
+  ) {
     this.db = this.executor() as unknown as Kysely<Database>;
   }
 
@@ -76,6 +84,7 @@ export class TestDatabase {
       const order: [string, 'asc' | 'desc'][] = [];
       let limit = Infinity;
       let placement: Row = {};
+      let inserts: Row[] | undefined;
       let selected: string[] | undefined;
       let aggregate: ((rows: Row[]) => Row) | undefined;
       let lockingRead = false;
@@ -90,6 +99,19 @@ export class TestDatabase {
 
         const rows = tables[table] ??= [];
         if (mode === 'insert') {
+          this.beforeInsert?.(table, inserts ?? [placement]);
+          if (inserts) {
+            if (table === 'notification_deliveries') {
+              for (const item of inserts) {
+                const duplicate = upsert && rows.some((row) => row.event_id === item.event_id
+                  && (item.user_id ? row.user_id === item.user_id : row.webhook_id === item.webhook_id));
+                if (!duplicate) rows.push({ status: 'pending', attempts: 0, ...structuredClone(item) });
+              }
+            } else {
+              rows.push(...structuredClone(inserts));
+            }
+            return [];
+          }
           if (upsert && table === 'patient_identity_guards' && rows.some((row) =>
             row.organisation_id === placement.organisation_id && row.identity_key === placement.identity_key,
           )) return [];
@@ -100,12 +122,19 @@ export class TestDatabase {
             Object.assign(existingSettings, { timezone, urgent_deadline_business_hours });
             return [];
           }
-          const defaults = table === 'triage_rules' ? { deleted_at: null, created_at: new Date(), updated_at: new Date() } : {};
+          const defaults = table === 'triage_rules' ? { deleted_at: null, created_at: new Date(), updated_at: new Date() }
+            : table === 'notification_deliveries' ? { status: 'pending', attempts: 0 } : {};
           rows.push({ ...defaults, ...structuredClone(placement) });
           return [];
         }
 
         const matching = rows.filter((row) => predicates.every((predicate) => predicate(row)));
+        if (mode === 'delete') {
+          const affectedRows = this.beforeDelete?.(table, matching);
+          const removed = new Set(matching);
+          tables[table] = rows.filter((row) => !removed.has(row));
+          return [{ numDeletedRows: affectedRows ?? BigInt(matching.length) }];
+        }
         if (mode === 'update') {
           for (const row of matching) Object.assign(row, structuredClone(placement));
           return [{ numUpdatedRows: BigInt(matching.length) }];
@@ -119,6 +148,7 @@ export class TestDatabase {
           return 0;
         }).slice(0, limit);
         if (aggregate) return [aggregate(ordered)];
+        this.afterSelect?.(table, ordered.length);
         return structuredClone(selected
           ? ordered.map((row) => Object.fromEntries(selected!.map((key) => [key, row[key]])))
           : ordered);
@@ -126,13 +156,14 @@ export class TestDatabase {
 
       const execute = (): Promise<Row[]> => mode === 'select' || lock
         ? run(lock, working)
-        : this.transaction<Row[]>((executor: any) => executor[mode === 'insert' ? 'insertInto' : 'updateTable'](table)
-          .fromQuery(predicates, placement, upsert).execute());
+        : this.transaction<Row[]>((executor: any) => executor[mode === 'insert' ? 'insertInto' : mode === 'delete' ? 'deleteFrom' : 'updateTable'](table)
+          .fromQuery(predicates, placement, upsert, inserts).execute());
 
       const chain = {
-        fromQuery: (filters: Predicate[], values: Row, useUpsert: boolean) => {
+        fromQuery: (filters: Predicate[], values: Row, useUpsert: boolean, rows?: Row[]) => {
           predicates.push(...filters);
           placement = values;
+          inserts = rows;
           upsert = useUpsert;
           return chain;
         },
@@ -148,10 +179,15 @@ export class TestDatabase {
         },
         forUpdate: () => { lockingRead = true; return chain; },
         forShare: () => { lockingRead = true; return chain; },
+        skipLocked: () => chain,
         limit: (count: number) => { limit = count; return chain; },
         orderBy: (key: string, direction: 'asc' | 'desc' = 'asc') => { order.push([key, direction]); return chain; },
         set: (values: Row) => { placement = values; return chain; },
-        values: (values: Row) => { placement = values; return chain; },
+        values: (values: Row | Row[]) => {
+          if (Array.isArray(values)) inserts = values;
+          else placement = values;
+          return chain;
+        },
         onDuplicateKeyUpdate: () => { upsert = true; return chain; },
         execute,
         executeTakeFirst: async () => (await execute())[0],
@@ -168,6 +204,7 @@ export class TestDatabase {
       selectFrom: (table: keyof Database) => query(table, 'select'),
       updateTable: (table: keyof Database) => query(table, 'update'),
       insertInto: (table: keyof Database) => query(table, 'insert'),
+      deleteFrom: (table: keyof Database) => query(table, 'delete'),
     };
   }
 }

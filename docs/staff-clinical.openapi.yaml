@@ -1,0 +1,155 @@
+openapi: 3.0.3
+info:
+  title: Heron Referrals Staff Clinical API
+  version: 1.0.0
+servers:
+  - url: /api
+security:
+  - StaffBearer: []
+paths:
+  /referrals/{id}/triage:
+    parameters:
+      - $ref: '#/components/parameters/ReferralId'
+    post:
+      summary: Record an eligible reviewer's decision for the current round
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision, submissionRound, expectedVersion]
+              properties:
+                decision: { type: string, enum: [accept, reject, on_hold] }
+                submissionRound: { type: integer, minimum: 1 }
+                expectedVersion: { type: integer, minimum: 1 }
+                comment:
+                  type: string
+                  maxLength: 1000
+                  description: Required for reject and on_hold.
+      responses:
+        '200': { description: Decision recorded }
+        '400': { description: Invalid decision input }
+        '401': { description: Staff authentication required }
+        '403': { description: Reviewer is ineligible or submitted this round }
+        '404': { description: Referral absent from the staff member's organisation }
+        '409': { description: Changed version or round, duplicate vote, or invalid state }
+  /referrals/{id}/seen:
+    parameters:
+      - $ref: '#/components/parameters/ReferralId'
+    post:
+      summary: Record attendance as a Clinician or Admin
+      description: Requires access to the referral and a current Booked referral version.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [appointmentReference, expectedVersion]
+              properties:
+                appointmentReference:
+                  type: string
+                  minLength: 1
+                  maxLength: 255
+                  description: Non-blank reference without control characters. Leading and trailing whitespace is trimmed.
+                expectedVersion: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Attendance recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [referral]
+                properties:
+                  referral:
+                    type: object
+                    required: [id, status, version, appointmentReference, seenAt]
+                    properties:
+                      id: { type: string }
+                      status: { type: string, enum: [seen] }
+                      version: { type: integer }
+                      appointmentReference: { type: string }
+                      seenAt: { type: string, format: date-time }
+        '400': { description: Invalid appointment reference or expected version }
+        '401': { description: Staff authentication required }
+        '403': { description: Staff role is ineligible }
+        '404': { description: Referral absent or outside staff access }
+        '409':
+          description: Invalid state or REFERRAL_VERSION_CONFLICT with the current version
+  /referrals/{id}/triage-notes/{noteId}:
+    parameters:
+      - $ref: '#/components/parameters/ReferralId'
+      - name: noteId
+        in: path
+        required: true
+        schema: { type: string }
+    patch:
+      summary: Edit a private triage note as its author
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [noteText, expectedUpdatedAt]
+              properties:
+                noteText: { type: string, description: Non-blank text up to 65535 UTF-8 bytes. }
+                expectedUpdatedAt: { type: string, format: date-time }
+      responses:
+        '200': { description: Note updated }
+        '400': { description: Invalid note text or timestamp }
+        '401': { description: Staff authentication required }
+        '403': { description: Staff role or referral access denied }
+        '404': { description: Referral or authored note not found }
+        '409': { description: Note has changed since the last read }
+  /referrals/{id}/reassignment-options:
+    parameters:
+      - $ref: '#/components/parameters/ReferralId'
+    get:
+      summary: List eligible reviewers for a waiting referral (Admin only)
+      responses:
+        '200': { description: Active tenant reviewers, remaining acceptances, current version and current round }
+        '401': { description: Staff authentication required }
+        '403': { description: Admin role required }
+        '404': { description: Referral absent from the organisation }
+        '409': { description: Referral is no longer waiting }
+  /referrals/{id}/reassign:
+    parameters:
+      - $ref: '#/components/parameters/ReferralId'
+    post:
+      summary: Change the assignment for a waiting referral (Admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expectedVersion, expectedSubmissionRound]
+              properties:
+                expectedVersion: { type: integer, minimum: 1 }
+                expectedSubmissionRound: { type: integer, minimum: 0 }
+                eligibleGroup: { type: string, enum: [named_users, all_clinicians, all_admins], default: named_users }
+                eligibleUserIds:
+                  type: array
+                  description: Required for named reviewers. Leave empty or omit for a group.
+                  items: { type: string }
+      responses:
+        '200': { description: Assignment updated in the current submission round }
+        '400': { description: Invalid or insufficient eligible reviewers }
+        '401': { description: Staff authentication required }
+        '403': { description: Admin role required }
+        '404': { description: Referral absent from the organisation }
+        '409': { description: Referral is no longer waiting or its version or round changed }
+components:
+  securitySchemes:
+    StaffBearer:
+      type: http
+      scheme: bearer
+  parameters:
+    ReferralId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }

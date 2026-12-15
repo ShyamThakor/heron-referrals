@@ -1,3 +1,6 @@
+import { referralAssignmentChange, referralHistoryActions, referralReviewerIds, referralStaffNames } from './detail-fields.js';
+import { ReferralVersionConflict } from './version-conflict.js';
+import type { NotificationEvents } from '../notifications/events.js';
 import { bookingDetails, deadlineFromReceipt } from './booking.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { sql, type Kysely } from 'kysely';
@@ -7,8 +10,9 @@ import type {
   Database,
   ReferralSpecialty,
   ReferralUrgency,
+  ReviewedPatientIdentity,
 } from '../db/types.js';
-import { canReadReferral } from './access.js';
+import { canReadReferral, isWaitingForUser } from './access.js';
 import { parseFlexibleDate } from '../extraction/letter-parser.js';
 import {
   normalizePatientName,
@@ -34,6 +38,7 @@ export interface UpdateReferralFieldsInput {
   urgency?: ReferralUrgency | null;
   specialty?: ReferralSpecialty | null;
   expectedVersion: number;
+  reviewedPatient?: ReviewedPatientIdentity;
 }
 
 export interface ConfirmReferralPatientInput {
@@ -62,6 +67,21 @@ function formatDateOnly(value: Date | string | null): string | null {
   return String(value).slice(0, 10);
 }
 
+function validateReviewedPatient(value: ReviewedPatientIdentity) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+    || ![value.fullName, value.dateOfBirth, value.clinicMrn].every((field) => field === null || typeof field === 'string')) {
+    throw new ReferralReviewError('Invalid patient identity fields', 400);
+  }
+  const fullName = value.fullName?.trim() || null;
+  const clinicMrn = value.clinicMrn?.trim() || null;
+  const dateOfBirth = value.dateOfBirth ? parseFlexibleDate(value.dateOfBirth) : null;
+  if ((fullName?.length ?? 0) > 255 || (clinicMrn?.length ?? 0) > 64
+    || (value.dateOfBirth && (!dateOfBirth || dateOfBirth > new Date().toISOString().slice(0, 10)))) {
+    throw new ReferralReviewError('Check the patient name, date of birth and MRN', 400);
+  }
+  return { fullName, dateOfBirth, clinicMrn };
+}
+
 function requireReferralVersion(version: number): void {
   if (!Number.isSafeInteger(version) || version < 1) {
     throw new ReferralReviewError('expectedVersion must be a positive integer', 400);
@@ -73,28 +93,39 @@ export class ReferralReviewService {
     private readonly db: Kysely<Database>,
     private readonly matchingService: PatientMatchingService,
     private readonly auditService: AuditService,
+    private readonly notifications?: NotificationEvents,
   ) {}
+
+  private async readReferral(trx: Kysely<Database>, auth: AuthenticatedUser, referralId: string) {
+    const referral = await trx.selectFrom('referrals').selectAll()
+      .where('id', '=', referralId).where('organisation_id', '=', auth.organisationId)
+      .forShare().executeTakeFirst();
+    if (!referral) throw new ReferralReviewError('Referral not found', 404);
+    if (!(await canReadReferral(trx, auth, referral))) {
+      throw new ReferralReviewError('You do not have access to this referral', 403);
+    }
+    return referral;
+  }
+
+  async getReferralDocument(auth: AuthenticatedUser, referralId: string, documentId: string) {
+    return this.db.transaction().execute(async (trx) => {
+      await this.readReferral(trx, auth, referralId);
+      const document = await trx.selectFrom('referral_documents').select(['storage_key', 'mime_type'])
+        .where('organisation_id', '=', auth.organisationId).where('referral_id', '=', referralId)
+        .where('id', '=', documentId).executeTakeFirst();
+      if (!document || document.mime_type !== 'application/pdf') {
+        throw new ReferralReviewError('Referral letter not found', 404);
+      }
+      return document.storage_key;
+    });
+  }
 
   async getReferralDetails(auth: AuthenticatedUser, referralId: string) {
     return this.db.transaction().execute(async (trx) => {
       const { organisationId } = auth;
-      const referral = await trx
-        .selectFrom('referrals')
-        .selectAll()
-        .where('id', '=', referralId)
-        .where('organisation_id', '=', organisationId)
-        .forShare()
-        .executeTakeFirst();
+      const referral = await this.readReferral(trx, auth, referralId);
 
-      if (!referral) {
-        throw new ReferralReviewError('Referral not found', 404);
-      }
-
-      if (!(await canReadReferral(trx, auth, referral))) {
-        throw new ReferralReviewError('You do not have access to this referral', 403);
-      }
-
-      const [patient, document, extraction] = await Promise.all([
+      const [patient, document, extraction, events] = await Promise.all([
         referral.patient_id
           ? trx
               .selectFrom('patients')
@@ -128,17 +159,33 @@ export class ReferralReviewService {
           .where('organisation_id', '=', organisationId)
           .orderBy('created_at', 'desc')
           .executeTakeFirst(),
+        trx.selectFrom('audit_logs').select(['id', 'action', 'actor_user_id', 'created_at', 'details'])
+          .where('organisation_id', '=', organisationId)
+          .where('entity_type', '=', 'referral').where('entity_id', '=', referralId)
+          .where('action', 'in', [...referralHistoryActions])
+          .orderBy('created_at').orderBy('id').execute(),
       ]);
 
-      let patientMatching: PatientMatchResult | null = null;
-      if (!referral.patient_id && extraction) {
-        patientMatching = await this.matchingService.findMatches({
-          organisationId,
-          fullName: extraction.patient_name,
-          dateOfBirth: formatDateOnly(extraction.patient_dob),
-          clinicMrn: extraction.patient_mrn,
-        });
-      }
+      const reviewedPatient = typeof referral.reviewed_patient_identity === 'string'
+        ? JSON.parse(referral.reviewed_patient_identity) as ReviewedPatientIdentity
+        : referral.reviewed_patient_identity ?? null;
+      const identity = reviewedPatient ?? (extraction ? {
+        fullName: extraction.patient_name,
+        dateOfBirth: formatDateOnly(extraction.patient_dob),
+        clinicMrn: extraction.patient_mrn,
+      } : null);
+      const patientMatching: PatientMatchResult | null = !referral.patient_id && identity
+        ? await this.matchingService.findMatches({ organisationId, ...identity })
+        : null;
+
+      const alreadyDecided = isWaitingForUser(auth, referral) && await trx.selectFrom('triage_decisions').select('id')
+        .where('organisation_id', '=', organisationId).where('referral_id', '=', referralId)
+        .where('submission_round', '=', referral.submission_round).where('decided_by_user_id', '=', auth.userId)
+        .executeTakeFirst();
+      const reviewerIds = referralReviewerIds(referral.eligible_user_ids_json);
+      const names = await referralStaffNames(trx, organisationId, [
+        ...reviewerIds, ...events.map((event) => event.actor_user_id),
+      ]);
 
       return {
         referral: {
@@ -147,6 +194,14 @@ export class ReferralReviewService {
           patientId: referral.patient_id,
           status: referral.status,
           receivedAt: referral.received_at,
+          submittedAt: referral.submitted_at,
+          seenAt: referral.seen_at,
+          appointmentReference: referral.appointment_reference,
+          canReassign: auth.role === 'admin' && referral.status === 'awaiting_triage',
+          canDecide: isWaitingForUser(auth, referral) && !alreadyDecided,
+          canMarkSeen: referral.status === 'booked' && (auth.role === 'clinician' || auth.role === 'admin'),
+          reviewerGroup: referral.eligible_group,
+          reviewerNames: reviewerIds.flatMap((id) => names.get(id) ?? []),
           ...bookingDetails(referral),
           referringPractice: referral.referring_practice,
           referringDoctor: referral.referring_doctor,
@@ -236,7 +291,15 @@ export class ReferralReviewService {
                   : null,
             }
           : null,
+        reviewedPatient,
         patientMatching,
+        workflowEvents: events.map((event) => ({
+          id: event.id,
+          action: event.action,
+          at: event.created_at,
+          actorName: event.actor_user_id ? names.get(event.actor_user_id) ?? null : null,
+          assignmentChange: event.action === 'referral.triage_reassigned' ? referralAssignmentChange(event.details) : null,
+        })),
       };
     });
   }
@@ -267,6 +330,7 @@ export class ReferralReviewService {
         action: 'referral.extraction_retry_requested', entityType: 'referral', entityId: referralId,
         details: { documentId },
       }, trx);
+      await this.notifications?.referralChanged(trx, { organisationId: auth.organisationId, referralId, at: new Date() });
     });
   }
 
@@ -325,6 +389,11 @@ export class ReferralReviewService {
       changedFields.push('specialty');
     }
 
+    if (input.reviewedPatient !== undefined) {
+      updates.reviewed_patient_identity = JSON.stringify(validateReviewedPatient(input.reviewedPatient));
+      changedFields.push('reviewedPatient');
+    }
+
     if (changedFields.length === 0) {
       throw new ReferralReviewError('No valid referral fields provided', 400);
     }
@@ -332,7 +401,7 @@ export class ReferralReviewService {
     await this.db.transaction().execute(async (trx) => {
       const existing = await trx
         .selectFrom('referrals')
-        .select(['id', 'status', 'version', 'received_at', 'urgent_deadline_at'])
+        .select(['id', 'status', 'version', 'received_at', 'urgent_deadline_at', 'patient_id'])
         .where('id', '=', referralId)
         .where('organisation_id', '=', auth.organisationId)
         .forUpdate()
@@ -341,17 +410,17 @@ export class ReferralReviewService {
       if (!existing) {
         throw new ReferralReviewError('Referral not found', 404);
       }
+      if (existing.version !== input.expectedVersion) throw new ReferralVersionConflict(existing.version);
       if (existing.status !== 'received' && existing.status !== 'on_hold') {
         throw new ReferralReviewError(
           `Cannot modify referral in "${existing.status}" state`,
           409,
         );
       }
-      if (existing.version !== input.expectedVersion) {
-        throw new ReferralReviewError(
-          'Referral was modified by another user; reload and try again',
-          409,
-        );
+
+
+      if (input.reviewedPatient !== undefined && (existing.status !== 'received' || existing.patient_id)) {
+        throw new ReferralReviewError('Patient identity can only be reviewed for an unlinked Received referral', 409);
       }
 
       if (input.urgency !== undefined) {
@@ -389,6 +458,9 @@ export class ReferralReviewService {
         },
         trx,
       );
+      await this.notifications?.referralChanged(trx, {
+        organisationId: auth.organisationId, referralId, at: new Date(), version: existing.version + 1,
+      });
     });
 
     return this.getReferralDetails(auth, referralId);
@@ -424,6 +496,7 @@ export class ReferralReviewService {
       if (!referral) {
         throw new ReferralReviewError('Referral not found', 404);
       }
+      if (referral.version !== input.expectedVersion) throw new ReferralVersionConflict(referral.version);
       if (referral.status !== 'received') {
         throw new ReferralReviewError(
           `Cannot link patient in "${referral.status}" state`,
@@ -431,9 +504,7 @@ export class ReferralReviewService {
         );
       }
 
-      if (referral.version !== input.expectedVersion) {
-        throw new ReferralReviewError('Referral was modified; reload and try again', 409);
-      }
+
 
       let targetPatient: MatchedPatient;
 
@@ -571,6 +642,9 @@ export class ReferralReviewService {
         trx,
       );
 
+      await this.notifications?.referralChanged(trx, {
+        organisationId: auth.organisationId, referralId, at: new Date(), version: referral.version + 1,
+      });
       return targetPatient;
     });
 

@@ -27,7 +27,17 @@ export class OrganisationSettingsService {
     return getOrganisationSettings(this.db, organisationId);
   }
 
+  async getTimezone(organisationId: string) {
+    const row = await this.db.selectFrom('organisation_settings').select('timezone')
+      .where('organisation_id', '=', organisationId).executeTakeFirst();
+    return isOrganisationTimezone(row?.timezone) ? row.timezone : null;
+  }
+
   async update(auth: AuthenticatedUser, input: { timezone?: unknown; urgentDeadlineBusinessHours?: unknown }) {
+    if (typeof input !== 'object' || Array.isArray(input)
+      || Object.keys(input).some((key) => !['timezone', 'urgentDeadlineBusinessHours'].includes(key))) {
+      throw new OrganisationSettingsError('Unsupported organisation settings');
+    }
     const { timezone, urgentDeadlineBusinessHours } = input;
     if (timezone === undefined && urgentDeadlineBusinessHours === undefined) {
       throw new OrganisationSettingsError('Supply timezone or urgentDeadlineBusinessHours');

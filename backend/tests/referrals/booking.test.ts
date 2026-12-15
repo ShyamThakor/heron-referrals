@@ -154,3 +154,35 @@ it('enforces booking and settings roles and exposes safe validation errors over 
     settings: { timezone: 'Asia/Kolkata', urgentDeadlineBusinessHours: 5 },
   });
 });
+
+it('returns only the configured timezone to authenticated staff in their own organisation', async () => {
+  const { db, http } = setup();
+  const rows = db.rows('organisation_settings');
+  rows.push(
+    { organisation_id: 'org-1', timezone: 'Europe/London', urgent_deadline_business_hours: 12 },
+    { organisation_id: 'org-2', timezone: 'Asia/Kolkata', urgent_deadline_business_hours: 24 },
+  );
+  const endpoint = '/organisation-settings/timezone';
+  assert.equal((await http(endpoint)).status, 401);
+  for (const actor of [admin, coordinator, clinician, foreign]) {
+    const otherOrganisation = actor === foreign ? 'org-1' : 'org-2';
+    const response = await http(`${endpoint}?organisationId=${otherOrganisation}`, {
+      headers: { 'x-user': actor.userId },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await response.json(), { timezone: actor === foreign ? 'Asia/Kolkata' : 'Europe/London' });
+  }
+  for (const actor of [coordinator, clinician]) {
+    assert.equal((await http('/organisation-settings', { headers: { 'x-user': actor.userId } })).status, 403);
+  }
+
+  rows[0].timezone = 'Invalid/Zone';
+  const options = { headers: { 'x-user': coordinator.userId } };
+  for (const state of ['invalid', 'missing']) {
+    if (state === 'missing') rows.shift();
+    const response = await http(endpoint, options);
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: 'Organisation timezone is unavailable' });
+  }
+});

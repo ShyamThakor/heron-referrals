@@ -1,7 +1,6 @@
 import { safeErrorContext } from '../infrastructure/safe-errors.js';
 import { randomUUID } from 'node:crypto';
 import type { AuditService } from '../audit/service.js';
-import type { AuthenticatedUser } from '../auth/types.js';
 import type { DocumentProcessingStatus } from '../db/types.js';
 import type { ReferralExtractionQueue } from '../queue/referral-extraction.js';
 import type { StorageService } from '../storage/s3.js';
@@ -11,6 +10,7 @@ import {
 } from './pdf-validation.js';
 import type {
   CreatedReferralRecord,
+  CreateReferralWithDocumentInput,
   CreateReferralWithDocumentResult,
   ReferralUploadRepository,
 } from './repository.js';
@@ -52,9 +52,10 @@ export class ReferralUploadService {
   ) {}
 
   async uploadReferralPdf(
-    auth: AuthenticatedUser,
+    auth: CreateReferralWithDocumentInput['auth'],
     file: UploadedFileInput | undefined,
     uploadedAt: Date = new Date(),
+    externalReference?: string,
   ): Promise<UploadReferralPdfResult> {
     const validated = validatePdfUpload(file);
     const referralId = randomUUID();
@@ -74,6 +75,7 @@ export class ReferralUploadService {
       created = await this.repository.createWithDocumentAndAudit(
         {
           auth,
+          externalReference,
           referralId,
           documentId,
           originalFilename: validated.originalFilename,

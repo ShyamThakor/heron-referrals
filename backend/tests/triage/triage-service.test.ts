@@ -38,6 +38,19 @@ describe('submission and decision concurrency', () => {
     assert.deepEqual(db.locks, ['referrals', 'referrals']);
   });
 
+  it('requires the second versioned reviewer to reload after a concurrent acceptance', async () => {
+    const { db, triage } = setup(waiting);
+    const input = { decision: 'accept' as const, submissionRound: 1, expectedVersion: 1 };
+    const results = await Promise.allSettled([firstClinician, secondClinician].map((clinician) =>
+      triage.recordDecision(clinician, 'ref-1', input)));
+    assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1);
+    assert.equal(results.filter((result) => result.status === 'rejected' && result.reason.currentVersion === 2).length, 1);
+    const remaining = results[0].status === 'rejected' ? firstClinician : secondClinician;
+    await triage.recordDecision(remaining, 'ref-1', { ...input, expectedVersion: 2 });
+    assert.equal(db.rows('referrals')[0].status, 'triaged');
+    assert.equal(db.rows('triage_decisions').length, 2);
+  });
+
   it('keeps rejection final when it races an acceptance', async () => {
     const { db, triage } = setup({ ...waiting, required_acceptances: 1 });
     const [reject, accept] = await Promise.allSettled([
@@ -90,12 +103,12 @@ describe('submission history', () => {
     await triage.recordDecision(firstClinician, 'ref-1', { decision: 'accept', comment: 'Internal assessment', submissionRound: 1 });
     await triage.recordDecision(secondClinician, 'ref-1', { decision: 'on_hold', comment: 'Need details', submissionRound: 1 });
     await rules.updateRule(admin, rule.id, { ...original, name: 'Revised', conditions: [] });
-    await triage.submitForTriage(coordinator, 'ref-1', { expectedVersion: 3, expectedSubmissionRound: 1 });
+    await triage.submitForTriage(coordinator, 'ref-1', { expectedVersion: 4, expectedSubmissionRound: 1 });
     await triage.recordDecision(firstClinician, 'ref-1', { decision: 'accept', submissionRound: 2 });
     assert.equal(db.rows('referrals')[0].status, 'awaiting_triage');
     await triage.recordDecision(secondClinician, 'ref-1', { decision: 'on_hold', comment: 'Need more details', submissionRound: 2 });
     await rules.deleteRule(admin, rule.id);
-    await triage.submitForTriage(coordinator, 'ref-1', { expectedVersion: 5, expectedSubmissionRound: 2 });
+    await triage.submitForTriage(coordinator, 'ref-1', { expectedVersion: 7, expectedSubmissionRound: 2 });
     await triage.recordDecision(firstClinician, 'ref-1', { decision: 'accept', submissionRound: 3 });
 
     const history = await triage.getSubmissionHistory(coordinator, 'ref-1');

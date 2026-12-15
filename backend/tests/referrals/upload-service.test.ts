@@ -84,6 +84,7 @@ class FakeReferralUploadRepository implements ReferralUploadRepository {
       throw new Error('Simulated DB transaction failure');
     }
     this.created.push(input);
+    assert.ok('userId' in input.auth);
     await auditService.recordForUser(input.auth, {
       action: 'referral.uploaded',
       entityType: 'referral',

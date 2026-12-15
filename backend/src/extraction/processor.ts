@@ -1,3 +1,4 @@
+import type { NotificationEvents } from '../notifications/events.js';
 import { randomUUID } from 'node:crypto';
 import type { Kysely } from 'kysely';
 import type { AuditService } from '../audit/service.js';
@@ -15,6 +16,7 @@ export interface ExtractionProcessorDependencies {
   db: Kysely<Database>;
   storageService: StorageService;
   auditService: AuditService;
+  notifications?: NotificationEvents;
   extractText?: (buffer: Buffer, signal: AbortSignal) => Promise<string>;
   now?: () => Date;
   timeoutMs?: number;
@@ -59,6 +61,9 @@ export async function processReferralExtractionJob(
         entityType: 'referral', entityId: current.referral_id,
         details: { documentId: data.documentId, processingStatus: 'completed' }, createdAt: startedAt,
       }, trx);
+      await deps.notifications?.referralChanged(trx, {
+        organisationId: data.organisationId, referralId: current.referral_id, at: startedAt,
+      });
       return;
     }
 
@@ -77,6 +82,9 @@ export async function processReferralExtractionJob(
         details: { documentId: data.documentId, terminal: true, reason: 'attempts_exhausted' },
         createdAt: startedAt,
       }, trx);
+      await deps.notifications?.referralChanged(trx, {
+        organisationId: data.organisationId, referralId: current.referral_id, at: startedAt,
+      });
       return;
     }
 
@@ -90,6 +98,9 @@ export async function processReferralExtractionJob(
       .where('id', '=', data.documentId)
       .where('organisation_id', '=', data.organisationId)
       .execute();
+    await deps.notifications?.referralChanged(trx, {
+      organisationId: data.organisationId, referralId: current.referral_id, at: startedAt,
+    });
     return { ...current, attempt };
   });
   if (!document) return;
@@ -183,6 +194,9 @@ export async function processReferralExtractionJob(
         details: { documentId: data.documentId, processingStatus: 'completed' },
         createdAt: extractedAt,
       }, trx);
+      await deps.notifications?.referralChanged(trx, {
+        organisationId: data.organisationId, referralId: document.referral_id, at: extractedAt,
+      });
     });
   } catch {
     const failedAt = now();
@@ -204,6 +218,9 @@ export async function processReferralExtractionJob(
         details: { documentId: data.documentId, attempt: document.attempt, terminal },
         createdAt: failedAt,
       }, trx);
+      await deps.notifications?.referralChanged(trx, {
+        organisationId: data.organisationId, referralId: document.referral_id, at: failedAt,
+      });
       return true;
     });
     if (recorded) throw new Error('PDF extraction failed');
