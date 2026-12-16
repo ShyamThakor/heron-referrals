@@ -1,0 +1,58 @@
+services:
+  api1:
+    environment: &e2e_backends
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      S3_ENDPOINT: http://minio:9000
+  api2:
+    environment: *e2e_backends
+  worker:
+    environment:
+      <<: *e2e_backends
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      SMTP_USER: ""
+      SMTP_PASSWORD: ""
+      SMTP_SECURE: "false"
+      SMTP_REQUIRE_TLS: "false"
+
+  nginx:
+    ports: !reset []
+  mailpit:
+    ports: !reset []
+
+  browser:
+    profiles: [e2e]
+    image: node:22-bookworm
+    network_mode: service:nginx
+    init: true
+    shm_size: 1gb
+    environment:
+      HERON_E2E_DISPOSABLE: "1"
+      HERON_E2E_BASE_URL: http://127.0.0.1
+      HERON_E2E_ARTIFACTS: /artifacts
+    volumes:
+      - ./frontend/package.json:/source/frontend/package.json:ro
+      - ./frontend/package-lock.json:/source/frontend/package-lock.json:ro
+      - ./frontend/e2e:/source/frontend/e2e:ro
+      - ./samples/sample-1.pdf:/source/samples/sample-1.pdf:ro
+      - ${HERON_E2E_OUTPUT_DIR:?Set a private artifact directory outside the checkout}:/artifacts
+    working_dir: /workspace/frontend
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        test -n "$${HERON_E2E_DEMO_PASSWORD:-}" || { echo 'Set HERON_E2E_DEMO_PASSWORD to the synthetic demo seed password.' >&2; exit 1; }
+        cp /source/frontend/package.json /source/frontend/package-lock.json .
+        cp -r /source/frontend/e2e .
+        mkdir -p ../samples
+        cp /source/samples/sample-1.pdf ../samples/
+        npm ci --no-audit --no-fund
+        npx --no-install playwright install --with-deps chromium
+        umask 077
+        if [ "$${HERON_E2E_WEBHOOK_FIXTURE:-}" = 1 ]; then
+          node --test --test-name-pattern='Admin creates, edits, rotates' e2e/workflows.test.mjs
+        else
+          npm run test:e2e
+        fi

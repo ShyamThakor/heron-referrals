@@ -1,0 +1,7 @@
+services:
+  api1:
+    extra_hosts:
+      - "heron-receiver.test:8.8.8.8"
+  api2:
+    extra_hosts:
+      - "heron-receiver.test:8.8.8.8"

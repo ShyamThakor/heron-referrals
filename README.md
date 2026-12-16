@@ -217,6 +217,82 @@ The backend test script builds the app and tests before invoking Node's test run
 
 The runtime backend image prunes development dependencies. Run the full test command from a checkout with its lockfile-installed development dependencies.
 
+### Playwright browser tests with Docker
+
+Run from the repository root. This suite writes synthetic referrals and changes Admin settings. Use a new Compose project and demo database for each run. The browser override removes gateway and Mailpit host port bindings and puts Chromium in the gateway's network namespace. The existing `npm test` command still runs the frontend DOM tests.
+
+#### Start a disposable stack
+
+```sh
+e2e_dir=$(mktemp -d /tmp/heron-e2e.XXXXXXXX)
+e2e_project="heron-e2e-$(basename "$e2e_dir" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')"
+export HERON_E2E_OUTPUT_DIR="$e2e_dir/artifacts"
+mkdir -m 700 "$HERON_E2E_OUTPUT_DIR"
+cp .env.example "$e2e_dir/compose.env"
+chmod 600 "$e2e_dir/compose.env"
+```
+
+Edit the temporary `compose.env` as described in [Configure the environment](#1-configure-the-environment). Use throwaway local credentials, keep the service hostnames from the template, and leave any existing checkout `.env` and stack alone. Keep using the same shell for the commands below.
+
+```sh
+e2e() {
+  docker compose --env-file "$e2e_dir/compose.env" --project-name "$e2e_project" \
+    -f docker-compose.yml -f frontend/e2e/compose.yml "$@"
+}
+e2e --profile e2e config --quiet &&
+e2e build &&
+e2e up -d --wait mysql redis minio &&
+e2e run --rm api1 npm run db:migrate &&
+e2e run --rm api1 npm run db:seed:demo &&
+e2e up -d --wait
+```
+
+#### Run the four default workflows
+
+At the prompt, enter only the shared synthetic password from [Demo accounts](#demo-accounts). The runner sets `HERON_E2E_BASE_URL=http://127.0.0.1` inside the gateway namespace and mounts `HERON_E2E_OUTPUT_DIR` as `HERON_E2E_ARTIFACTS=/artifacts`. Keep that host directory private and outside the checkout. Traces and screenshots can contain demo session tokens, newly generated keys or signing secrets, and synthetic patient details.
+
+```sh
+printf 'Synthetic demo seed password: '
+IFS= read -r HERON_E2E_DEMO_PASSWORD
+export HERON_E2E_DEMO_PASSWORD
+e2e run --rm --no-deps -e HERON_E2E_DEMO_PASSWORD browser
+```
+
+The runner installs locked npm dependencies, runs `npx --no-install playwright install --with-deps chromium` inside the Debian container, and runs `npm run test:e2e`. Docker needs access to the npm registry, Debian packages, and Playwright browser downloads. No host Node.js or browser installation is required.
+
+#### Run the opt-in webhook workflow
+
+The fixture override maps `heron-receiver.test` to `8.8.8.8` in **both** API replicas so the webhook URL passes the public-address validation. This is a DNS validation fixture. Stop the worker before enabling it to prevent background delivery while the test creates and rotates the webhook. Recreate Nginx after replacing the API replicas so it resolves their current addresses.
+
+```sh
+e2e_webhook() {
+  e2e -f frontend/e2e/compose.webhook.yml "$@"
+}
+e2e stop worker &&
+e2e_webhook up -d --wait api1 api2 &&
+e2e_webhook up -d --wait --no-deps --force-recreate nginx &&
+e2e_webhook run --rm --no-deps -e HERON_E2E_DEMO_PASSWORD \
+  -e HERON_E2E_WEBHOOK_FIXTURE=1 browser
+```
+
+Restore the normal API containers and worker after the fixture run, including after a test failure. The fixture DNS mapping is scoped to the two overridden API containers.
+
+```sh
+e2e up -d --wait api1 api2 &&
+e2e up -d --wait --no-deps --force-recreate nginx &&
+e2e up -d --wait &&
+e2e ps
+```
+
+#### Clean up
+
+```sh
+e2e down
+unset HERON_E2E_DEMO_PASSWORD
+```
+
+This stops and removes only the disposable project's containers and network. Its volumes remain. To discard the synthetic database, queue, and objects, use `e2e down --volumes` only with the disposable project created above. Keep or remove the private artifact directory separately. Never commit its contents or the temporary environment file.
+
 ## Troubleshooting
 
 | Symptom | Check |
